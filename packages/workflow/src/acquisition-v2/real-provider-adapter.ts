@@ -3,7 +3,7 @@ import type { ResourceProvider } from "../ports.js";
 import { resourceFingerprintMatches } from "../user-requests.js";
 import type { CandidateRegistry } from "./candidate-registry.js";
 import { deadLinkKey, type DeadLinkStore } from "./dead-links.js";
-import { brandOfUrl, candidateDriveLabel, resourceLinkKey } from "./resource-link.js";
+import { brandOfUrl, candidateDriveLabel, resourceLinkKey, storageProviderForResourceType } from "./resource-link.js";
 import type { ResourceProviderV2, ResourceSnapshotV2 } from "./fake-provider.js";
 
 /**
@@ -39,6 +39,12 @@ export interface RealResourceProviderV2Options {
   };
   /** resourceLinkKey → the note for that link. Absent = no history this run. */
   linkHistory?: ReadonlyMap<string, string>;
+  /** The storage providers this run can actually transfer into (e.g. `["pan115"]`
+   *  when only a 115 drive is connected). When provided, each candidate whose brand
+   *  cannot land on any of them gets `noCompatibleDrive: true` so the agent skips it
+   *  instead of wasting a transfer on a guaranteed SANDBOX_NO_COMPATIBLE_DRIVE.
+   *  Omitted = unknown; no marking happens (behavior identical to before). */
+  connectedProviders?: readonly string[];
 }
 
 export class RealResourceProviderV2 implements ResourceProviderV2 {
@@ -48,6 +54,7 @@ export class RealResourceProviderV2 implements ResourceProviderV2 {
   private readonly deadLinkStore: DeadLinkStore | undefined;
   private readonly rejectedResources: RealResourceProviderV2Options["rejectedResources"];
   private readonly linkHistory: ReadonlyMap<string, string> | undefined;
+  private readonly connectedProviders: ReadonlySet<string> | undefined;
   private readonly observedSnapshots = new Map<string, ResourceSnapshot>();
   /** real snapshot id → `sN`. Content-addressed providers repeat a snapshot id
    *  across keywords; the same snapshot keeps the same alias. */
@@ -60,12 +67,36 @@ export class RealResourceProviderV2 implements ResourceProviderV2 {
     this.deadLinkStore = options.deadLinkStore;
     this.rejectedResources = options.rejectedResources;
     this.linkHistory = options.linkHistory;
+    this.connectedProviders = options.connectedProviders
+      ? new Set(options.connectedProviders)
+      : undefined;
   }
 
   /** The domain snapshots observed this run (deduped by id — content-addressed
    *  providers repeat ids across keywords), for the workflow to persist. */
   snapshots(): ResourceSnapshot[] {
     return [...this.observedSnapshots.values()];
+  }
+
+  /** Whether this candidate's brand can land on NO connected drive.
+   *
+   *  Mirrors `MultiDriveStorageV2.resolveDriveForCandidate`'s compatibility rule:
+   *    - a brand-locked share link (夸克/115/123/天翼/UC/光鸭) can only land on a drive
+   *      of the SAME brand;
+   *    - a magnet can land on any magnet-capable drive (115 / 光牙 / 123).
+   *  When `connectedProviders` was never supplied we know nothing and never mark
+   *  (behavior identical to before this option existed). */
+  private isUnlandable(brand: string | null, provider: string | null): boolean {
+    if (!this.connectedProviders || this.connectedProviders.size === 0) return false;
+    if (brand === null) return false;
+    if (brand === "magnet") {
+      // Magnet-capable brands — keep in sync with MAGNET_CAPABLE_PROVIDERS in
+      // multi-drive-storage.ts.
+      const magnetCapable = ["pan115", "guangya", "pan123"];
+      return !magnetCapable.some((p) => this.connectedProviders!.has(p));
+    }
+    if (provider === null) return false;
+    return !this.connectedProviders.has(provider);
   }
 
   async search(keyword: string): Promise<ResourceSnapshotV2> {
@@ -146,6 +177,12 @@ export class RealResourceProviderV2 implements ResourceProviderV2 {
         const linkHistory = linkKey ? this.linkHistory?.get(linkKey) : undefined;
         const drive = includeDriveTags ? (resolvedBrands[idx] ?? undefined) : undefined;
         const driveLabel = drive ? candidateDriveLabel(drive) : undefined;
+        // A candidate whose brand cannot land on any connected drive will fail loud
+        // at transfer time. Mark it now (still shown — the agent may learn from it,
+        // e.g. "this title only exists on a drive I don't have") so it skips the
+        // guaranteed-to-fail transfer instead of burning an attempt.
+        const candidateProvider = resolvedBrands[idx] ? storageProviderForResourceType(resolvedBrands[idx]!) : null;
+        const noCompatibleDrive = this.isUnlandable(resolvedBrands[idx] ?? null, candidateProvider);
         const rawSize = candidate.providerPayload?.["sizeBytes"];
         const sizeBytes = includeDriveTags && typeof rawSize === "number" && Number.isFinite(rawSize) && rawSize > 0
           ? rawSize
@@ -155,6 +192,7 @@ export class RealResourceProviderV2 implements ResourceProviderV2 {
           title: candidate.title,
           ...(drive ? { drive } : {}),
           ...(driveLabel ? { driveLabel } : {}),
+          ...(noCompatibleDrive ? { noCompatibleDrive } : {}),
           ...(sizeBytes !== undefined ? { sizeBytes } : {}),
           ...(postedAt ? { postedAt } : {}),
           ...(linkHistory ? { linkHistory } : {}),

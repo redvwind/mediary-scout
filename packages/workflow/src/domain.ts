@@ -935,6 +935,71 @@ export function sortDrivesByOrder<T extends { id: string; createdAt?: string }>(
   });
 }
 
+/** Account-setting key storing the preferred provider order (JSON `string[]` of
+ *  provider ids, e.g. `["pan115","quark"]`). Distinct from `drive_order`: that one
+ *  names storageIds (per connected account), this one names providers (brand-level).
+ *  Use this when the intent is “always prefer 115 whenever present”, independent of
+ *  which concrete 115 storage row the user happened to connect first. */
+export const DRIVE_PROVIDER_PRIORITY_SETTING_KEY = "drive_provider_priority";
+
+/** Default brand-level priority when the account has not configured one.
+ *  Rationale: 115 offers stable direct-302 CDN links plus working magnet/offline
+ *  ingest, so it is the best "landing" drive for playback; other drives act as
+ *  fallbacks or sources for cross-drive copy. Drives not listed here sort after
+ *  every listed one, preserving their relative connection order. */
+export const DEFAULT_DRIVE_PROVIDER_PRIORITY: readonly string[] = [
+  "pan115",
+  "pan123",
+  "guangya",
+  "tianyi",
+];
+
+/** Parse a raw `drive_provider_priority` JSON value. Returns `null` for absent /
+ *  empty / malformed input so callers can distinguish “not configured” (fall back
+ *  to `DEFAULT_DRIVE_PROVIDER_PRIORITY`) from an explicit empty list (no brand
+ *  preference — pure connection order). Unknown / non-string entries are dropped. */
+export function parseDriveProviderPriority(raw: string | null | undefined): string[] | null {
+  if (raw === null || raw === undefined || raw.trim() === "") return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(parsed)) return null;
+  const providers = parsed.filter(
+    (v): v is string => typeof v === "string" && v.trim() !== "",
+  );
+  return providers;
+}
+
+/** Order drives by brand-level provider priority, then by `createdAt`. Pure.
+ *  Drives whose provider is absent from `priority` sort after all listed ones,
+ *  keeping their relative connection order. Stable and deterministic. */
+export function sortDrivesByProviderPriority<
+  T extends { id: string; createdAt?: string; provider?: string },
+>(drives: readonly T[], priority: readonly string[] | null | undefined): T[] {
+  const rank = new Map<string, number>();
+  priority?.forEach((provider, idx) => {
+    if (typeof provider === "string" && provider && !rank.has(provider)) {
+      rank.set(provider, idx);
+    }
+  });
+  if (rank.size === 0) {
+    // No priority configured: preserve connection order only.
+    return sortDrivesByOrder(drives, null);
+  }
+  return [...drives].sort((a, b) => {
+    const rA = a.provider !== undefined ? (rank.get(a.provider) ?? 9999) : 9999;
+    const rB = b.provider !== undefined ? (rank.get(b.provider) ?? 9999) : 9999;
+    if (rA !== rB) return rA - rB;
+    if (a.createdAt && b.createdAt && a.createdAt !== b.createdAt) {
+      return a.createdAt.localeCompare(b.createdAt);
+    }
+    return 0;
+  });
+}
+
 /** Format drive space into a concise human-readable Chinese string for settings cards
  *  and agent context. Negative remaining bytes (over-quota) are preserved explicitly,
  *  never clamped to zero. */

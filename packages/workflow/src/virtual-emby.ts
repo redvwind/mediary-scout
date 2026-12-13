@@ -22,13 +22,17 @@ import type { Account, ConnectedStorage } from "./account-credentials.js";
 import { verifyPassword } from "./auth/password.js";
 import {
   DEFAULT_ACCOUNT_ID,
+  DEFAULT_DRIVE_PROVIDER_PRIORITY,
   DRIVE_ORDER_SETTING_KEY,
+  DRIVE_PROVIDER_PRIORITY_SETTING_KEY,
   PUBLISH_DRIVE_PROVIDERS_SETTING_KEY,
   compareEpisodeCodes,
   episodePartsFromCode,
   formatByteSize,
+  parseDriveProviderPriority,
   parsePublishProviderWhitelist,
   sortDrivesByOrder,
+  sortDrivesByProviderPriority,
   type EpisodeCopy,
   type LocalSubtitle,
   type MediaTitle,
@@ -833,45 +837,62 @@ async function resolveMetadataForCopies(
 
 // ── Catalog Builder ──────────────────────────────────────────────────────────
 
+/** Parse a stored `drive_order` JSON value into a storageId list. Malformed → []. */
+function parseDriveOrderRaw(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Order storages for playback: explicit `drive_order` wins; otherwise brand
+ *  provider priority (115 first by default). Mirrors the same precedence used by
+ *  `resolveAccountActiveDrives` so the virtual Emby list and the acquisition
+ *  target chooser never disagree about which drive is “first”. */
+function orderStoragesForPlayback(
+  storages: readonly ConnectedStorage[],
+  driveOrderRaw: string | null | undefined,
+  providerPriorityRaw: string | null | undefined,
+): ConnectedStorage[] {
+  const driveOrder = parseDriveOrderRaw(driveOrderRaw);
+  if (driveOrder.length > 0) {
+    return sortDrivesByOrder(storages, driveOrder);
+  }
+  const priority = parseDriveProviderPriority(providerPriorityRaw) ?? DEFAULT_DRIVE_PROVIDER_PRIORITY;
+  return sortDrivesByProviderPriority(storages, priority);
+}
+
 async function loadAccountCatalog(
   repo: WorkflowRepository,
   accountId: string,
   options?: { allowProxyStreams?: boolean },
 ): Promise<AccountCatalog> {
   const allowProxyStreams = options?.allowProxyStreams ?? true;
-  const [trackedStates, storages, driveOrderRaw, publishProvidersRaw, progressRows] = await Promise.all([
+  const [trackedStates, storages, driveOrderRaw, publishProvidersRaw, providerPriorityRaw, progressRows] = await Promise.all([
     repo.listTrackedSeasonStates({ accountId, connectedStorageId: null }),
     repo.listConnectedStorages(accountId),
     repo.getAccountSetting(accountId, DRIVE_ORDER_SETTING_KEY),
     repo.getAccountSetting(accountId, PUBLISH_DRIVE_PROVIDERS_SETTING_KEY),
+    repo.getAccountSetting(accountId, DRIVE_PROVIDER_PRIORITY_SETTING_KEY),
     repo.listPlaybackProgress ? repo.listPlaybackProgress(accountId) : Promise.resolve([]),
   ]);
 
   // Publish whitelist (`virtual_emby_publish_providers`): when set, only copies living on
-  // those storage providers are published at all. This is a hard filter — NOT a sort — so a
+  // those storage providers are published at all. This is a hard filter - NOT a sort - so a
   // library configured as "115 only" never exposes a Quark/UC copy through any endpoint
   // (Items, PlaybackInfo, stream, subtitles, search facets).
   const publishWhitelist = parsePublishProviderWhitelist(publishProvidersRaw);
 
-  let driveOrder: string[] = [];
-  if (driveOrderRaw) {
-    try {
-      const parsed: unknown = JSON.parse(driveOrderRaw);
-      if (Array.isArray(parsed)) {
-        driveOrder = parsed.filter((v): v is string => typeof v === "string");
-      }
-    } catch {
-      driveOrder = [];
-    }
-  }
-
   // Two independent filters, both applied to the *storage set* before any copy is resolved:
-  //  1. Remote tunnels must never stream proxy-only drives (Quark / UC) — bandwidth guard.
+  //  1. Remote tunnels must never stream proxy-only drives (Quark / UC) - bandwidth guard.
   //  2. The publish whitelist restricts the library to specific providers (e.g. 115 only).
   const eligibleStorages = storages
     .filter((s) => allowProxyStreams || isDirectRedirectProvider(s.provider))
     .filter((s) => publishWhitelist === null || publishWhitelist.has(s.provider));
-  const orderedStorages = sortDrivesByOrder(eligibleStorages, driveOrder);
+  const orderedStorages = orderStoragesForPlayback(eligibleStorages, driveOrderRaw, providerPriorityRaw);
   const driveRank = new Map<string, number>();
   orderedStorages.forEach((s, idx) => driveRank.set(s.id, idx));
   const storagesById = new Map<string, ConnectedStorage>(orderedStorages.map((s) => [s.id, s]));
@@ -899,7 +920,9 @@ async function loadAccountCatalog(
   }
 
   const sortCopies = (copies: PlayableCopy[]): PlayableCopy[] => {
-    const hasCustomOrder = driveOrder.length > 0;
+    // `driveRank` already encodes the full precedence (explicit drive_order, else
+    // brand provider priority, else connection order), so it is always authoritative.
+    const hasCustomOrder = driveRank.size > 0;
     return [...copies].sort((a, b) => {
       // 1. Active drives before frozen drives
       const activeA = a.storage.status === "active" ? 0 : 1;
@@ -1372,11 +1395,12 @@ async function loadPlayableCopiesForItem(
     return [];
   }
   const targetType: MediaType = ref.kind === "movie" ? "movie" : ref.mediaType;
-  const [allStates, storages, driveOrderRaw, publishProvidersRaw] = await Promise.all([
+  const [allStates, storages, driveOrderRaw, publishProvidersRaw, providerPriorityRaw] = await Promise.all([
     repo.listTrackedSeasonStates({ accountId, connectedStorageId: null }),
     repo.listConnectedStorages(accountId),
     repo.getAccountSetting(accountId, DRIVE_ORDER_SETTING_KEY),
     repo.getAccountSetting(accountId, PUBLISH_DRIVE_PROVIDERS_SETTING_KEY),
+    repo.getAccountSetting(accountId, DRIVE_PROVIDER_PRIORITY_SETTING_KEY),
   ]);
   const matchingStates = allStates.filter((st) => {
     if (st.title.tmdbId !== ref.tmdbId || st.title.type !== targetType) return false;
@@ -1385,21 +1409,12 @@ async function loadPlayableCopiesForItem(
   });
   if (matchingStates.length === 0) return [];
 
-  let driveOrder: string[] = [];
-  if (driveOrderRaw) {
-    try {
-      const parsed: unknown = JSON.parse(driveOrderRaw);
-      if (Array.isArray(parsed)) driveOrder = parsed.filter((v): v is string => typeof v === "string");
-    } catch {
-      driveOrder = [];
-    }
-  }
   // Mirror loadAccountCatalog's publish whitelist so a stream request can never reach a copy
   // the catalog already refuses to publish (otherwise: invisible in the UI, still playable by URL).
   const publishWhitelist = parsePublishProviderWhitelist(publishProvidersRaw);
   const publishableStorages =
     publishWhitelist === null ? storages : storages.filter((s) => publishWhitelist.has(s.provider));
-  const orderedStorages = sortDrivesByOrder(publishableStorages, driveOrder);
+  const orderedStorages = orderStoragesForPlayback(publishableStorages, driveOrderRaw, providerPriorityRaw);
   const driveRank = new Map<string, number>();
   orderedStorages.forEach((s, idx) => driveRank.set(s.id, idx));
   const storagesById = new Map<string, ConnectedStorage>(orderedStorages.map((s) => [s.id, s]));
@@ -1506,7 +1521,9 @@ async function loadPlayableCopiesForItem(
       }
     }
   }
-  const hasCustomOrder = driveOrder.length > 0;
+  // Same reasoning as `sortCopies`: `driveRank` reflects the resolved drive order
+  // (including the default 115-first provider priority), so it always applies.
+  const hasCustomOrder = driveRank.size > 0;
   return out.sort((a, b) => {
     const activeA = a.storage.status === "active" ? 0 : 1;
     const activeB = b.storage.status === "active" ? 0 : 1;

@@ -6,6 +6,7 @@ import { Check, Copy, DatabaseBackup, Eye, EyeOff, LoaderCircle, Power, RefreshC
 import {
   getVirtualEmbyBackfillStatusAction,
   regenerateVirtualEmbyTokenAction,
+  setDriveProviderPriorityAction,
   setVirtualEmbyEnabledAction,
   setVirtualEmbyPublishProvidersAction,
   startVirtualEmbyBackfillAction,
@@ -32,6 +33,9 @@ export interface VirtualEmbyPanelProps {
   initialPublishProviders?: string[];
   /** Drives the owner can publish from (provider + label only; no credentials). */
   availableDrives?: Array<{ id: string; provider: string; label: string | null; status: string }>;
+  /** Brand-level provider priority deciding which drive new acquisitions land on when no
+   *  explicit per-storage `drive_order` is configured. `null` = default (115 first). */
+  initialProviderPriority?: string[] | null;
 }
 
 function formatBackfillMessage(
@@ -81,6 +85,7 @@ export function VirtualEmbyPanel({
   initialBackfillStatus,
   initialPublishProviders,
   availableDrives,
+  initialProviderPriority,
 }: VirtualEmbyPanelProps) {
   const router = useRouter();
   const [isPending, startTransition] = useTransition();
@@ -95,6 +100,13 @@ export function VirtualEmbyPanel({
   );
   const [isStartingBackfill, setIsStartingBackfill] = useState(false);
   const [publishProviders, setPublishProviders] = useState<string[]>(initialPublishProviders ?? []);
+  const [providerPriority, setProviderPriority] = useState<string[] | null>(
+    initialProviderPriority ?? null,
+  );
+
+  useEffect(() => {
+    setProviderPriority(initialProviderPriority ?? null);
+  }, [initialProviderPriority]);
 
   useEffect(() => {
     setPublishProviders(initialPublishProviders ?? []);
@@ -267,6 +279,30 @@ export function VirtualEmbyPanel({
     });
   };
 
+  const handleSaveProviderPriority = (next: string[] | null) => {
+    startTransition(async () => {
+      const r = await runAction(
+        () => setDriveProviderPriorityAction(next),
+        (msg) => showStatus(`❌ ${msg}`),
+      );
+      if (!r.ok) return;
+      if (r.value.ok) {
+        setProviderPriority(next);
+        showStatus(
+          next === null
+            ? "✅ 已恢复默认优先级（115 优先）"
+            : next.length === 0
+              ? "✅ 已设为按连接顺序（无品牌偏好）"
+              : `✅ 已保存 ${next.length} 类网盘优先级`,
+          4500,
+        );
+        router.refresh();
+      } else {
+        showStatus(`❌ ${r.value.message ?? "保存失败"}`);
+      }
+    });
+  };
+
   const maskedToken = token ? `${token.slice(0, 6)}${"•".repeat(16)}${token.slice(-4)}` : "";
 
   return (
@@ -387,6 +423,92 @@ export function VirtualEmbyPanel({
               {publishProviders.length === 0
                 ? "当前发布全部已连接网盘。勾选后仅发布所选盘位（例如只勾 115），其他盘的副本不会出现在播放器里，也无法通过直链绕过。"
                 : `当前仅发布：${publishProviders.join(" / ")}。未勾选的网盘副本对播放器完全不可见。`}
+            </span>
+          </div>
+
+          <div className="virtual-emby-row">
+            <label className="push-label">落盘优先级</label>
+            <div className="virtual-emby-copy-line" style={{ flexWrap: "wrap", gap: 8 }}>
+              {(() => {
+                const connectedProviders = [
+                  ...new Set((availableDrives ?? []).map((d) => d.provider)),
+                ];
+                if (connectedProviders.length === 0) {
+                  return <span className="panel-note">尚未连接任何网盘</span>;
+                }
+                const providerLabel = (provider: string) =>
+                  (availableDrives ?? []).find((d) => d.provider === provider)?.label ?? provider;
+                // Effective order: saved priority, else the built-in default.
+                const effective =
+                  providerPriority ?? ["pan115", "pan123", "guangya", "tianyi"];
+                const ordered = [
+                  ...effective.filter((p) => connectedProviders.includes(p)),
+                  ...connectedProviders.filter((p) => !effective.includes(p)),
+                ];
+                const move = (index: number, delta: number) => {
+                  const next = [...ordered];
+                  const target = index + delta;
+                  if (target < 0 || target >= next.length) return;
+                  [next[index], next[target]] = [next[target]!, next[index]!];
+                  handleSaveProviderPriority(next);
+                };
+                return (
+                  <>
+                    {ordered.map((provider, idx) => (
+                      <span
+                        key={provider}
+                        className="panel-note"
+                        style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+                      >
+                        <span
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 6,
+                            padding: "2px 8px",
+                            borderRadius: 6,
+                            background: idx === 0 ? "rgba(46,204,113,0.14)" : undefined,
+                          }}
+                        >
+                          {providerLabel(provider)}
+                          {idx === 0 ? <span style={{ opacity: 0.7 }}>首选</span> : null}
+                        </span>
+                        <button
+                          type="button"
+                          className="secondary-button"
+                          disabled={!isOwner || isPending || idx === 0}
+                          aria-label={`${providerLabel(provider)} 上移`}
+                          onClick={() => move(idx, -1)}
+                        >
+                          ↑
+                        </button>
+                        <button
+                          type="button"
+                          className="secondary-button"
+                          disabled={!isOwner || isPending || idx === ordered.length - 1}
+                          aria-label={`${providerLabel(provider)} 下移`}
+                          onClick={() => move(idx, 1)}
+                        >
+                          ↓
+                        </button>
+                      </span>
+                    ))}
+                    {providerPriority !== null ? (
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        disabled={!isOwner || isPending}
+                        onClick={() => handleSaveProviderPriority(null)}
+                      >
+                        恢复默认（115 优先）
+                      </button>
+                    ) : null}
+                  </>
+                );
+              })()}
+            </div>
+            <span className="panel-note">
+              新获取的影视优先落在排在首位的网盘（默认 115）。仅当您未在上方手工设过每盘顺序时生效；空间不足时自动落到下一个有余量的盘。
             </span>
           </div>
 
