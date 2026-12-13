@@ -23,9 +23,11 @@ import { verifyPassword } from "./auth/password.js";
 import {
   DEFAULT_ACCOUNT_ID,
   DRIVE_ORDER_SETTING_KEY,
+  PUBLISH_DRIVE_PROVIDERS_SETTING_KEY,
   compareEpisodeCodes,
   episodePartsFromCode,
   formatByteSize,
+  parsePublishProviderWhitelist,
   sortDrivesByOrder,
   type EpisodeCopy,
   type LocalSubtitle,
@@ -517,8 +519,10 @@ export class VirtualEmbyCatalogCache {
     this.ttlMs = Math.max(500, options?.ttlMs ?? DEFAULT_CATALOG_CACHE_TTL_MS);
   }
 
-  private keyFor(accountId: string, allowProxyStreams: boolean): string {
-    return `${accountId}::${allowProxyStreams ? "lan" : "remote"}`;
+  private keyFor(accountId: string, allowProxyStreams: boolean, publishKey: string): string {
+    // `publishKey` keeps "115 only" and "all drives" catalogs in separate cache slots. Without
+    // it, flipping the publish whitelist would keep serving the previous library for a full TTL.
+    return `${accountId}::${allowProxyStreams ? "lan" : "remote"}::${publishKey}`;
   }
 
   private currentVersion(accountId: string): number {
@@ -546,8 +550,9 @@ export class VirtualEmbyCatalogCache {
     allowProxyStreams: boolean,
     loader: () => Promise<AccountCatalog>,
     nowMs: number = Date.now(),
+    publishKey: string = "",
   ): Promise<AccountCatalog> {
-    const key = this.keyFor(accountId, allowProxyStreams);
+    const key = this.keyFor(accountId, allowProxyStreams, publishKey);
     const maxAttempts = 3;
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       const cached = this.entries.get(key);
@@ -834,12 +839,19 @@ async function loadAccountCatalog(
   options?: { allowProxyStreams?: boolean },
 ): Promise<AccountCatalog> {
   const allowProxyStreams = options?.allowProxyStreams ?? true;
-  const [trackedStates, storages, driveOrderRaw, progressRows] = await Promise.all([
+  const [trackedStates, storages, driveOrderRaw, publishProvidersRaw, progressRows] = await Promise.all([
     repo.listTrackedSeasonStates({ accountId, connectedStorageId: null }),
     repo.listConnectedStorages(accountId),
     repo.getAccountSetting(accountId, DRIVE_ORDER_SETTING_KEY),
+    repo.getAccountSetting(accountId, PUBLISH_DRIVE_PROVIDERS_SETTING_KEY),
     repo.listPlaybackProgress ? repo.listPlaybackProgress(accountId) : Promise.resolve([]),
   ]);
+
+  // Publish whitelist (`virtual_emby_publish_providers`): when set, only copies living on
+  // those storage providers are published at all. This is a hard filter — NOT a sort — so a
+  // library configured as "115 only" never exposes a Quark/UC copy through any endpoint
+  // (Items, PlaybackInfo, stream, subtitles, search facets).
+  const publishWhitelist = parsePublishProviderWhitelist(publishProvidersRaw);
 
   let driveOrder: string[] = [];
   if (driveOrderRaw) {
@@ -853,9 +865,12 @@ async function loadAccountCatalog(
     }
   }
 
-  const eligibleStorages = allowProxyStreams
-    ? storages
-    : storages.filter((s) => isDirectRedirectProvider(s.provider));
+  // Two independent filters, both applied to the *storage set* before any copy is resolved:
+  //  1. Remote tunnels must never stream proxy-only drives (Quark / UC) — bandwidth guard.
+  //  2. The publish whitelist restricts the library to specific providers (e.g. 115 only).
+  const eligibleStorages = storages
+    .filter((s) => allowProxyStreams || isDirectRedirectProvider(s.provider))
+    .filter((s) => publishWhitelist === null || publishWhitelist.has(s.provider));
   const orderedStorages = sortDrivesByOrder(eligibleStorages, driveOrder);
   const driveRank = new Map<string, number>();
   orderedStorages.forEach((s, idx) => driveRank.set(s.id, idx));
@@ -1357,10 +1372,11 @@ async function loadPlayableCopiesForItem(
     return [];
   }
   const targetType: MediaType = ref.kind === "movie" ? "movie" : ref.mediaType;
-  const [allStates, storages, driveOrderRaw] = await Promise.all([
+  const [allStates, storages, driveOrderRaw, publishProvidersRaw] = await Promise.all([
     repo.listTrackedSeasonStates({ accountId, connectedStorageId: null }),
     repo.listConnectedStorages(accountId),
     repo.getAccountSetting(accountId, DRIVE_ORDER_SETTING_KEY),
+    repo.getAccountSetting(accountId, PUBLISH_DRIVE_PROVIDERS_SETTING_KEY),
   ]);
   const matchingStates = allStates.filter((st) => {
     if (st.title.tmdbId !== ref.tmdbId || st.title.type !== targetType) return false;
@@ -1378,7 +1394,12 @@ async function loadPlayableCopiesForItem(
       driveOrder = [];
     }
   }
-  const orderedStorages = sortDrivesByOrder(storages, driveOrder);
+  // Mirror loadAccountCatalog's publish whitelist so a stream request can never reach a copy
+  // the catalog already refuses to publish (otherwise: invisible in the UI, still playable by URL).
+  const publishWhitelist = parsePublishProviderWhitelist(publishProvidersRaw);
+  const publishableStorages =
+    publishWhitelist === null ? storages : storages.filter((s) => publishWhitelist.has(s.provider));
+  const orderedStorages = sortDrivesByOrder(publishableStorages, driveOrder);
   const driveRank = new Map<string, number>();
   orderedStorages.forEach((s, idx) => driveRank.set(s.id, idx));
   const storagesById = new Map<string, ConnectedStorage>(orderedStorages.map((s) => [s.id, s]));
@@ -2436,6 +2457,7 @@ export async function handleVirtualEmbyRequest(
           allowProxyStreams,
           () => loadAccountCatalog(ctx.repository, account.id, { allowProxyStreams }),
           nowMs,
+          (await ctx.repository.getAccountSetting(account.id, PUBLISH_DRIVE_PROVIDERS_SETTING_KEY)) ?? "",
         )
       : loadAccountCatalog(ctx.repository, account.id, { allowProxyStreams }),
     ensureVirtualEmbyImageSecret(ctx.repository),
