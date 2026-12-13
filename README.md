@@ -20,6 +20,17 @@
   <a href="README.en.md">English</a>
 </p>
 
+> ### 关于本仓库（redvwind fork）
+>
+> 这是 [`fancydirty/mediary-scout`](https://github.com/fancydirty/mediary-scout) 的**个人自部署分支**，不是上游官方仓库。
+> 上游的版本、文档、issue 处理都以**上游仓库**为准；本 fork 只承载「家庭 NAS 场景」的定制与试验性改动。
+>
+> - 上游原版：<https://github.com/fancydirty/mediary-scout>
+> - 上游文档：<https://mediaryscout.app>
+> - 本 fork 的改造清单与进度：见下方 **[改造路线图](#改造路线图-fork-专属)**
+>
+> 如果你是来找上游项目的，请直接去上游仓库；下面的内容仍然适用于上游软件本体。
+
 你说要哪部电影、剧或番，agent 自己去搜资源，挑最合适的转存进你自己的网盘（夸克 / UC / 115 / 光鸭 / 123 / 天翼），转完读回来确认真的到了，之后缺哪集还会接着补。内置[零扫库虚拟 Emby](docs/virtual-emby.md)，打开网易爆米花 / Infuse / Yamby / VidHub 等播放器直连就能看。
 
 点击前往下载：[GitHub Releases](https://github.com/fancydirty/mediary-scout/releases/latest)（macOS / Windows 桌面版）
@@ -81,19 +92,81 @@ docker compose up -d
 - [AI 选源与外挂字幕](https://mediaryscout.app/features/smart-search-and-subtitles/) · [搜索与网页查证](docs/web-research.md)：描述也能找片；官方不分季的作品怎么对集号
 - [架构速览](docs/architecture.md)
 
+## 改造路线图（fork 专属）
+
+本 fork 由自部署使用者维护，目标是把「多网盘混存」收敛成「**115 为主、夸克兜底**」的稳定播放链路。上游是通用多盘方案，本 fork 是单向度的深度定制，两者会长期存在差异。
+
+### 在做什么
+
+| # | 目标 | 为什么 | 状态 |
+|---|---|---|---|
+| 1 | **虚拟 Emby 只发布指定盘位** | 多盘共用时，同名低质副本会混进播放器列表，体验不可控 | ✅ 已完成（[PR #1](https://github.com/redvwind/mediary-scout/pull/1)） |
+| 2 | **115 优先选源** | 115 直链稳定、秒传可用，应作为首选落地盘 | 🚧 进行中 |
+| 3 | **夸克 → 115 转存兜底** | 夸克资源多但直链弱；有的片子只能从夸克找到 | 🚧 进行中 |
+| 4 | **虚拟 Emby 仅挂 115** | 依托第 1 项的白名单，把播放面收敛到单一盘位 | 🚧 待验收 |
+| 5 | **多源字幕自动匹配** | 外挂字幕是本场景刚需，单源命中率不够 | 📋 计划中 |
+
+### 阶段 1：虚拟 Emby 发布盘位白名单 ✅
+
+新增账号级设置 `virtual_emby_publish_providers`，决定虚拟 Emby **只发布哪些盘位**的内容。
+
+关键设计：白名单是**硬过滤**而非排序。列表渲染（`loadAccountCatalog`）与直连播放解析（`loadPlayableCopiesForItem`）两处同时过滤——否则会出现「界面上看不见、但拿到 item id 仍能直链播放」的漏洞。
+
+未设置或设为空 → 不限制，维持原行为，对既有部署零破坏。
+
+### 阶段 2：115 优先选源
+
+在 `selection_preference` 的软性偏好之外，增加**盘位维度的硬性排序**：同一资源在多个盘位都有副本时，优先落 115。
+
+与阶段 1 的区别：阶段 1 管「发布什么」，阶段 2 管「优先存哪」。
+
+### 阶段 3：夸克 → 115 转存兜底
+
+当 115 侧没有可用资源、或质量明显低于夸克侧时，先在夸克转存，再通过秒传把它落到 115。
+
+技术要点：115 的 `Open` 存储能力实测 `cas_rapid=false`，**严格的秒传不可用**，需要退化为「限量中转」——即完整下载后再上传，校验 SHA-256 一致。这一步的可行性已在 605 KB 小样上验证通过，大文件待测。
+
+### 阶段 4：端到端验收
+
+真实 Emby 客户端 + 真实 115 账号 + 真实剧集，确认：列表只出现 115 源、点开能播、缺集能补、字幕能挂上。
+
+### 进度记录
+
+本表随开发更新。当前里程碑：
+
+- **2026-12-13** —— 阶段 1 完成，[PR #1](https://github.com/redvwind/mediary-scout/pull/1) 已提交，CI 全绿（含真 Postgres 16 下的 `.pg.test.ts`）。
+
 ## 免责声明
 
 巡影是开源、自部署的软件，不提供、也永远不会提供托管服务：你自己跑实例，自带网盘和 AI 模型的凭证。它做的就是你本可以在自己网盘里手动完成的那些文件操作。详见[项目定位](docs/distribution-and-legal-positioning.md)。与 115、夸克、UC、光鸭、123、天翼、TMDB 及任何索引器均无隶属关系。
 
 ## 致谢
 
+### 上游项目
+
+- [fancydirty/mediary-scout](https://github.com/fancydirty/mediary-scout)：本项目前身。本 fork 的全部代码基础来自它，采用 0BSD 许可证
+- [fancydirty/subtitle-scout](https://github.com/fancydirty/subtitle-scout)：多源字幕搜索（AGPL-3.0，需独立进程运行）
+
+### 依赖与服务
+
 - [PanSou](https://github.com/fish2018/pansou-web)：资源搜索后端
 - [Prowlarr](https://github.com/Prowlarr/Prowlarr)：索引器管理（可选）
 - [p115client](https://github.com/ChenyangGao/p115client)：115 API 参考
 - [p123client](https://github.com/ChenyangGao/p123client)：123网盘 API 参考
 - [AList](https://github.com/AlistGo/alist)：光鸭云盘 API 参考（`drivers/guangyapan`）
+- [OpenList](https://github.com/OpenListTeam/OpenList)：挂载与 STRM 生成（本部署单独运行，非本项目依赖）
 - [cloud189-auto-save](https://github.com/1307super/cloud189-auto-save) / [cloudpan189-api](https://github.com/tickstep/cloudpan189-api)：天翼云盘 API 参考
 - [TMDB](https://www.themoviedb.org/)：影视元数据（本产品未获 TMDB 认证或背书）
+- [ASSRT](https://assrt.net/)：字幕搜索 API（可选）
+
+### 本 fork 的参考与借镜
+
+- [MoviePilot](https://github.com/jxxghp/MoviePilot)：国内自建媒体库的先驱，许多设计思路（转存、识别、字幕）均在参考之列
+- [LINUX DO 社区](https://linux.do)：自部署经验与踩坑记录的重要来源
+
+### 工具
+
+- 本 fork 的部分开发与调试由 [OpenClaw](https://github.com/openclaw/openclaw) 协助完成
 
 ## Star History
 <a href="https://www.star-history.com/?repos=fancydirty%2Fmediary-scout&type=date&legend=top-left">
