@@ -104,6 +104,8 @@ import {
   MEDIA_SERVER_SETTING_KEYS,
   parseMediaServerDelaySeconds,
   PUBLISH_DRIVE_PROVIDERS_SETTING_KEY,
+  DRIVE_PROVIDER_PRIORITY_SETTING_KEY,
+  parseDriveProviderPriority,
   resolveInitialSelectionPreferenceText,
 } from "@media-track/workflow";
 import { isDemoMode } from "../../lib/demo-mode";
@@ -962,9 +964,10 @@ async function VirtualEmbySection() {
 
   // Publish whitelist + the drives the owner can pick from. Only provider + label are sent to
   // the client — never credentials. `connectedStorage` rows carry no payload here.
-  const [publishProvidersRaw, connectedStorages] = await Promise.all([
+  const [publishProvidersRaw, connectedStorages, providerPriorityRaw] = await Promise.all([
     repository.getAccountSetting(accountId, PUBLISH_DRIVE_PROVIDERS_SETTING_KEY),
     repository.listConnectedStorages(accountId).catch(() => []),
+    repository.getAccountSetting(accountId, DRIVE_PROVIDER_PRIORITY_SETTING_KEY),
   ]);
   const publishProviders: string[] = (() => {
     if (!publishProvidersRaw) return [];
@@ -981,6 +984,8 @@ async function VirtualEmbySection() {
     label: s.label,
     status: s.status,
   }));
+  // `null` = never configured → the client shows the built-in default (115 first).
+  const initialProviderPriority = parseDriveProviderPriority(providerPriorityRaw);
 
   return (
     <section id="virtual-emby" className="panel" style={{ maxWidth: 720 }}>
@@ -1008,6 +1013,7 @@ async function VirtualEmbySection() {
         initialBackfillStatus={initialBackfillStatus}
         initialPublishProviders={publishProviders}
         availableDrives={availableDrives}
+        initialProviderPriority={initialProviderPriority}
       />
     </section>
   );

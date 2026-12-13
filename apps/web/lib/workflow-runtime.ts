@@ -96,6 +96,10 @@ import {
   resolveQueueStorageChoice,
   resolveWorkspaceFromParam,
   DRIVE_ORDER_SETTING_KEY,
+  DRIVE_PROVIDER_PRIORITY_SETTING_KEY,
+  DEFAULT_DRIVE_PROVIDER_PRIORITY,
+  parseDriveProviderPriority,
+  sortDrivesByProviderPriority,
   DRIVE_SPACE_CACHE_TTL_MS,
   sortDrivesByOrder,
   type AcquisitionDriveContext,
@@ -1076,6 +1080,62 @@ export async function setAccountDriveOrder(
   await repository.setAccountSetting(accountId, DRIVE_ORDER_SETTING_KEY, JSON.stringify(unique));
 }
 
+/** Read the account's brand-level provider priority (`drive_provider_priority` setting).
+ *  Returns `null` when unset (callers fall back to `DEFAULT_DRIVE_PROVIDER_PRIORITY`),
+ *  and `[]` when the user explicitly cleared it (no brand preference). */
+export async function getAccountDriveProviderPriority(
+  accountId: string,
+  repository: Pick<WorkflowRepository, "getAccountSetting"> = getWorkflowRepository(),
+): Promise<string[] | null> {
+  try {
+    const raw = await repository.getAccountSetting(accountId, DRIVE_PROVIDER_PRIORITY_SETTING_KEY);
+    return parseDriveProviderPriority(raw);
+  } catch {
+    return null;
+  }
+}
+
+/** Persist the account's brand-level provider priority. Passing `null` clears the
+ *  setting (empty string → treated as “not configured” by
+ *  `parseDriveProviderPriority`, so the default applies again). Passing `[]` stores
+ *  an explicit “no brand preference” list. */
+export async function setAccountDriveProviderPriority(
+  accountId: string,
+  providers: readonly string[] | null,
+  repository: Pick<WorkflowRepository, "setAccountSetting"> = getWorkflowRepository(),
+): Promise<void> {
+  if (providers === null) {
+    await repository.setAccountSetting(accountId, DRIVE_PROVIDER_PRIORITY_SETTING_KEY, "");
+    return;
+  }
+  const unique = [...new Set(providers.map((p) => p.trim()).filter(Boolean))];
+  await repository.setAccountSetting(accountId, DRIVE_PROVIDER_PRIORITY_SETTING_KEY, JSON.stringify(unique));
+}
+
+/** Order connected storages by drive priority, applying brand-level provider
+ *  priority ONLY when the user has not configured an explicit `drive_order`.
+ *
+ *  Precedence:
+ *  1. explicit `drive_order` (storageId list) — the user has spoken, honor it verbatim;
+ *  2. `drive_provider_priority` if set, else `DEFAULT_DRIVE_PROVIDER_PRIORITY`
+ *     (115 → 123 → guangya → tianyi → everything else);
+ *  3. connection order (`createdAt`) as the final tie-break.
+ *
+ *  This keeps existing deployments that already configured `drive_order` untouched
+ *  while giving new deployments a sensible "115 first" default. */
+export async function orderAccountStoragesByPriority<
+  T extends { id: string; createdAt?: string; provider: string },
+>(accountId: string, rows: readonly T[], repository?: Pick<WorkflowRepository, "getAccountSetting">): Promise<T[]> {
+  const driveOrder = await getAccountDriveOrder(accountId, repository as never);
+  if (driveOrder.length > 0) {
+    // 1. Explicit per-storage order wins outright — never second-guess it.
+    return sortDrivesByOrder(rows, driveOrder);
+  }
+  const configured = await getAccountDriveProviderPriority(accountId, repository as never);
+  const priority = configured ?? DEFAULT_DRIVE_PROVIDER_PRIORITY;
+  return sortDrivesByProviderPriority(rows, priority);
+}
+
 /**
  * Resolve all active, registered drives for `accountId` in the user's configured
  * priority order (`drive_order`, falling back to `created_at`). Each entry carries
@@ -1102,7 +1162,13 @@ export async function resolveAccountActiveDrives(
       return [];
     }
     const order = await getAccountDriveOrder(accountId, repo);
-    const sorted = sortDrivesByOrder(rows, order);
+    const sorted =
+      order.length > 0
+        ? sortDrivesByOrder(rows, order)
+        : sortDrivesByProviderPriority(
+            rows,
+            (await getAccountDriveProviderPriority(accountId, repo)) ?? DEFAULT_DRIVE_PROVIDER_PRIORITY,
+          );
     const resolved = await Promise.all(
       sorted.map(async (row): Promise<AcquisitionDriveContext | null> => {
         try {
@@ -3015,7 +3081,13 @@ export async function resolveQueueStorage(
       (storage) => isRegisteredStorageProvider(storage.provider),
     );
     const order = await getAccountDriveOrder(accountId);
-    const ordered = sortDrivesByOrder(storages, order);
+    const ordered =
+      order.length > 0
+        ? sortDrivesByOrder(storages, order)
+        : sortDrivesByProviderPriority(
+            storages,
+            (await getAccountDriveProviderPriority(accountId)) ?? DEFAULT_DRIVE_PROVIDER_PRIORITY,
+          );
     if (!explicitConnectedStorageId) {
       const firstActive = ordered.find((s) => s.status !== "frozen");
       if (firstActive) {
@@ -3690,7 +3762,13 @@ export async function getAccountConnectedStorages(options?: {
   const repository = getWorkflowRepository();
   const rawRows = await repository.listConnectedStorages(accountId);
   const order = await getAccountDriveOrder(accountId, repository);
-  const rows = sortDrivesByOrder(rawRows, order);
+  const rows =
+    order.length > 0
+      ? sortDrivesByOrder(rawRows, order)
+      : sortDrivesByProviderPriority(
+          rawRows,
+          (await getAccountDriveProviderPriority(accountId, repository)) ?? DEFAULT_DRIVE_PROVIDER_PRIORITY,
+        );
   const includeSpace = options?.includeSpace === true;
   return Promise.all(
     rows.map(async (row) => {

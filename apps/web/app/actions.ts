@@ -1662,6 +1662,40 @@ export async function setVirtualEmbyPublishProvidersAction(
   }
 }
 
+/** Persist the account's brand-level drive priority (`drive_provider_priority`).
+ *  Affects which drive new acquisitions land on when the user has NOT configured an
+ *  explicit per-storage `drive_order`. Passing `null` restores the default
+ *  (115 first). Owner-only. */
+export async function setDriveProviderPriorityAction(
+  providers: readonly string[] | null,
+): Promise<VirtualEmbyActionResult> {
+  assertNotDemo();
+  try {
+    const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
+    if (!(await resolveCurrentIsOwner())) {
+      return { ok: false, message: "只有站主可以修改盘位优先级。" };
+    }
+    const { getWorkflowRepository, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
+    const { DRIVE_PROVIDER_PRIORITY_SETTING_KEY } = await import("@media-track/workflow");
+    const accountId = await requireAuthenticatedAccountId();
+    const repository = getWorkflowRepository();
+    if (providers === null) {
+      await repository.setAccountSetting(accountId, DRIVE_PROVIDER_PRIORITY_SETTING_KEY, "");
+    } else {
+      const clean = [...new Set(providers.map((p) => p.trim()).filter(Boolean))];
+      await repository.setAccountSetting(
+        accountId,
+        DRIVE_PROVIDER_PRIORITY_SETTING_KEY,
+        JSON.stringify(clean),
+      );
+    }
+    revalidatePath("/settings");
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, message: error instanceof Error ? error.message : String(error) };
+  }
+}
+
 /** Enable or disable the built-in Virtual Emby server (owner-only instance switch). */
 export async function setVirtualEmbyEnabledAction(enabled: boolean): Promise<VirtualEmbyActionResult> {
   assertNotDemo();
