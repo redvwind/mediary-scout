@@ -161,6 +161,11 @@ export function selectRawSnapshotVisibleIndices(
  *  real signal); from here on a majority means the judge could not tell. */
 const JEV_FLAG_NOISE_MIN_ROWS = 10;
 
+/** One-line legend explaining the `❌无可用盘` suffix. Shown only when at least one
+ *  visible candidate carries the flag, so runs with a matching drive set stay silent. */
+const NO_COMPATIBLE_DRIVE_LEGEND =
+  "`❌无可用盘` = 该候选的分享链品牌在你已连接的网盘里没有对应盘（例如只连了 115 而候选是夸克分享）。这类候选传不进去，会直接报 SANDBOX_NO_COMPATIBLE_DRIVE。不要试图转存它们；如果某集只有这类候选，就如实上报「该集只在未连接的网盘上有资源」，不要谎报成未找到。";
+
 /** Shown in place of the flags when most rows would carry one. */
 const JEV_FLAGS_SUPPRESSED_NOTE =
   "系统的片名预筛对这批候选里的大多数都拿不准是不是目标作品(长篇动画常见:字幕组的季号/总集数和 TMDB 对不上),所以本次没有逐条标 ⚠。请按标题自己判断。";
@@ -900,6 +905,9 @@ export class TaskSandbox {
     const view = presentSnapshotForAgent(snapshot);
     if (view.legend) searchWarnings.push(view.legend);
     if (view.allDroppedWarning) searchWarnings.push(view.allDroppedWarning);
+    if (view.snapshot.candidates.some((c) => c.noCompatibleDrive)) {
+      searchWarnings.push(NO_COMPATIBLE_DRIVE_LEGEND);
+    }
 
     return {
       snapshot: view.snapshot,
@@ -2305,7 +2313,8 @@ export class TaskSandbox {
       const driveSuffix = labelText ? ` · ${labelText}` : "";
       const posted = candidate.postedAt ? ` · 发布 ${candidate.postedAt}` : "";
       const history = candidate.linkHistory ? ` · ${candidate.linkHistory}` : "";
-      document += `[${candidate.id}] ${candidate.title}${driveSuffix}${posted}${history}\n`;
+      const unlandable = candidate.noCompatibleDrive ? " · ❌无可用盘" : "";
+      document += `[${candidate.id}] ${candidate.title}${driveSuffix}${posted}${history}${unlandable}\n`;
     }
 
     if (remaining > 0) {
@@ -2313,6 +2322,9 @@ export class TaskSandbox {
     }
     if (view.legend) document += `\n${view.legend}\n`;
     if (view.allDroppedWarning) document += `\n${view.allDroppedWarning}\n`;
+    if (truncated.some((c) => c.noCompatibleDrive)) {
+      document += `\n${NO_COMPATIBLE_DRIVE_LEGEND}\n`;
+    }
 
     return { snapshotId, document, candidateCount: total };
   }

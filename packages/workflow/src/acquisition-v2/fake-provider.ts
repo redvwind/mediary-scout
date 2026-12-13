@@ -29,6 +29,11 @@ export interface SimResourceCandidate {
   postedAt?: string;
   /** This work's own transfers of the same link over the last 30 days. */
   linkHistory?: string;
+  /** True when NO connected drive can land this candidate's brand (e.g. a 夸克
+   *  share link while only 115 is connected). Transferring it would fail loud with
+   *  SANDBOX_NO_COMPATIBLE_DRIVE. Marked up front so the agent skips it instead of
+   *  burning a transfer attempt — the same information the sandbox enforces anyway. */
+  noCompatibleDrive?: boolean;
 }
 
 export interface ResourceSnapshotV2 {

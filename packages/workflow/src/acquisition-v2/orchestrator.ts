@@ -300,6 +300,12 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
     // called only once the agent searches).
     ...(rejectedSource ? { rejectedResources: { list: () => listRejected(), ...(strictRejected ? { strict: true } : {}) } } : {}),
     ...(linkNotes.size > 0 ? { linkHistory: linkNotes } : {}),
+    // When the run knows its connected drives, mark candidates that cannot land so
+    // the agent skips them instead of burning a guaranteed-to-fail transfer. Only set
+    // in multi-drive mode (request.drives); single-drive runs keep prior behavior.
+    ...(request.drives && request.drives.length > 0
+      ? { connectedProviders: request.drives.map((d) => d.provider) }
+      : {}),
   });
   const storage = createStorageAdapter(request, registry);
   const usingMultiDrive = storage instanceof MultiDriveStorageV2;
