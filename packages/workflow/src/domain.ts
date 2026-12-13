@@ -881,6 +881,34 @@ export const DRIVE_SPACE_CACHE_TTL_MS = 30 * 60 * 1000;
 /** Account-setting key storing the user's preferred drive order (JSON `string[]` of storageIds). */
 export const DRIVE_ORDER_SETTING_KEY = "drive_order";
 
+/** Account-setting key storing the Virtual Emby **publish whitelist** (JSON `string[]` of
+ *  storage providers, e.g. `["pan115"]`). An empty / missing value means "publish every
+ *  eligible drive" (current behaviour). */
+export const PUBLISH_DRIVE_PROVIDERS_SETTING_KEY = "virtual_emby_publish_providers";
+
+/**
+ * Parse the Virtual Emby publish-provider whitelist.
+ *
+ * Returns `null` when there is no restriction (missing / empty / malformed value), and a
+ * non-empty `Set` of provider ids when the user restricted publishing to specific drives.
+ * Keeping "no restriction" distinct from "empty set" matters: an empty set would publish
+ * nothing at all, which is never a useful configuration.
+ */
+export function parsePublishProviderWhitelist(raw: string | null | undefined): Set<string> | null {
+  if (!raw) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(parsed)) return null;
+  const providers = new Set(
+    parsed.filter((v): v is string => typeof v === "string" && v.trim() !== "").map((v) => v.trim()),
+  );
+  return providers.size > 0 ? providers : null;
+}
+
 /** Order a list of drives by a user-configured `drive_order` array. Any drive not
  *  named in `order` keeps its relative `createdAt` (connection-order) position after
  *  the ordered ones. Pure & deterministic. */

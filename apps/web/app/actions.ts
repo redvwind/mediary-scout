@@ -1629,6 +1629,39 @@ export interface VirtualEmbyActionResult {
   message?: string;
 }
 
+/**
+ * Persist which storage providers Virtual Emby is allowed to publish.
+ *
+ * An empty array means "publish every eligible drive" (the historical behaviour). Anything
+ * non-empty becomes a hard whitelist: copies on other providers are dropped from the catalog
+ * and refused on the stream route, so choosing `["pan115"]` yields a 115-only library.
+ */
+export async function setVirtualEmbyPublishProvidersAction(
+  providers: readonly string[],
+): Promise<VirtualEmbyActionResult> {
+  assertNotDemo();
+  try {
+    const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
+    if (!(await resolveCurrentIsOwner())) {
+      return { ok: false, message: "只有站主可以修改虚拟 Emby 的发布盘位。" };
+    }
+    const { PUBLISH_DRIVE_PROVIDERS_SETTING_KEY } = await import("@media-track/workflow");
+    const { getWorkflowRepository, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
+    const accountId = await requireAuthenticatedAccountId();
+    const repository = getWorkflowRepository();
+    const clean = [...new Set(providers.map((p) => p.trim()).filter(Boolean))];
+    await repository.setAccountSetting(
+      accountId,
+      PUBLISH_DRIVE_PROVIDERS_SETTING_KEY,
+      JSON.stringify(clean),
+    );
+    revalidatePath("/settings");
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, message: error instanceof Error ? error.message : String(error) };
+  }
+}
+
 /** Enable or disable the built-in Virtual Emby server (owner-only instance switch). */
 export async function setVirtualEmbyEnabledAction(enabled: boolean): Promise<VirtualEmbyActionResult> {
   assertNotDemo();
