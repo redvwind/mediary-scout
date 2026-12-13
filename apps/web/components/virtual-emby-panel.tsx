@@ -7,6 +7,7 @@ import {
   getVirtualEmbyBackfillStatusAction,
   regenerateVirtualEmbyTokenAction,
   setVirtualEmbyEnabledAction,
+  setVirtualEmbyPublishProvidersAction,
   startVirtualEmbyBackfillAction,
 } from "../app/actions";
 import type { VirtualEmbyBackfillJobSnapshot } from "../lib/virtual-emby-backfill-runner";
@@ -27,6 +28,10 @@ export interface VirtualEmbyPanelProps {
   unindexedSeasons?: number;
   unindexedCountError?: boolean;
   initialBackfillStatus?: VirtualEmbyBackfillJobSnapshot | undefined;
+  /** Provider ids currently published (empty = publish every eligible drive). */
+  initialPublishProviders?: string[];
+  /** Drives the owner can publish from (provider + label only; no credentials). */
+  availableDrives?: Array<{ id: string; provider: string; label: string | null; status: string }>;
 }
 
 function formatBackfillMessage(
@@ -74,6 +79,8 @@ export function VirtualEmbyPanel({
   unindexedSeasons = 0,
   unindexedCountError = false,
   initialBackfillStatus,
+  initialPublishProviders,
+  availableDrives,
 }: VirtualEmbyPanelProps) {
   const router = useRouter();
   const [isPending, startTransition] = useTransition();
@@ -87,6 +94,11 @@ export function VirtualEmbyPanel({
     initialBackfillStatus ?? null,
   );
   const [isStartingBackfill, setIsStartingBackfill] = useState(false);
+  const [publishProviders, setPublishProviders] = useState<string[]>(initialPublishProviders ?? []);
+
+  useEffect(() => {
+    setPublishProviders(initialPublishProviders ?? []);
+  }, [initialPublishProviders]);
 
   useEffect(() => {
     setEnabled(initialEnabled);
@@ -233,6 +245,28 @@ export function VirtualEmbyPanel({
     });
   };
 
+  const handleSavePublishProviders = (next: string[]) => {
+    startTransition(async () => {
+      const r = await runAction(
+        () => setVirtualEmbyPublishProvidersAction(next),
+        (msg) => showStatus(`❌ ${msg}`),
+      );
+      if (!r.ok) return;
+      if (r.value.ok) {
+        setPublishProviders(next);
+        showStatus(
+          next.length === 0
+            ? "✅ 已恢复：发布全部已连接网盘"
+            : `✅ 已限制为 ${next.length} 类网盘发布`,
+          4500,
+        );
+        router.refresh();
+      } else {
+        showStatus(`❌ ${r.value.message ?? "保存失败"}`);
+      }
+    });
+  };
+
   const maskedToken = token ? `${token.slice(0, 6)}${"•".repeat(16)}${token.slice(-4)}` : "";
 
   return (
@@ -299,6 +333,62 @@ export function VirtualEmbyPanel({
               </div>
             </div>
           ) : null}
+
+          <div className="virtual-emby-row">
+            <label className="push-label">发布盘位</label>
+            <div className="virtual-emby-copy-line" style={{ flexWrap: "wrap", gap: 8 }}>
+              {(() => {
+                const providers = [
+                  ...new Set((availableDrives ?? []).map((d) => d.provider)),
+                ].sort();
+                if (providers.length === 0) {
+                  return <span className="panel-note">尚未连接任何网盘</span>;
+                }
+                const labelFor = (provider: string) => {
+                  const drive = (availableDrives ?? []).find((d) => d.provider === provider);
+                  return drive?.label ?? provider;
+                };
+                return providers.map((provider) => {
+                  const checked = publishProviders.includes(provider);
+                  return (
+                    <label
+                      key={provider}
+                      className="panel-note"
+                      style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        disabled={!isOwner || isPending}
+                        onChange={(e) => {
+                          const next = e.target.checked
+                            ? [...publishProviders, provider]
+                            : publishProviders.filter((p) => p !== provider);
+                          handleSavePublishProviders(next);
+                        }}
+                      />
+                      {labelFor(provider)}
+                    </label>
+                  );
+                });
+              })()}
+              {publishProviders.length > 0 ? (
+                <button
+                  type="button"
+                  className="secondary-button"
+                  disabled={!isOwner || isPending}
+                  onClick={() => handleSavePublishProviders([])}
+                >
+                  恢复全部
+                </button>
+              ) : null}
+            </div>
+            <span className="panel-note">
+              {publishProviders.length === 0
+                ? "当前发布全部已连接网盘。勾选后仅发布所选盘位（例如只勾 115），其他盘的副本不会出现在播放器里，也无法通过直链绕过。"
+                : `当前仅发布：${publishProviders.join(" / ")}。未勾选的网盘副本对播放器完全不可见。`}
+            </span>
+          </div>
 
           <div className="virtual-emby-row">
             <label className="push-label">服务器地址（Emby）</label>

@@ -4,6 +4,7 @@ import {
   DriveFileNotFoundError,
   EMBY_LIBRARY_IDS,
   InMemoryWorkflowRepository,
+  PUBLISH_DRIVE_PROVIDERS_SETTING_KEY,
   VirtualEmbyCatalogCache,
   buildEmbyItemId,
   createEpisodeStates,
@@ -1463,6 +1464,84 @@ describe("Virtual Emby Server", () => {
     expect(poster.kind).toBe("redirect");
     if (poster.kind === "redirect") {
       expect(poster.tmdbImage).toEqual({ size: "w500", fileName: "fc-poster.jpg" });
+    }
+  });
+
+  it("publishes only whitelisted drive providers (115-only) and refuses direct streams to hidden copies", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const { ownerToken } = await seedCatalog(repo);
+    const resolveLink = vi.fn(async (input: { storage: { provider: string } }) => ({
+      url: `https://cdn.${input.storage.provider}.example/file.mkv`,
+      headers: {},
+      supportsRedirect: input.storage.provider !== "quark" && input.storage.provider !== "uc",
+    }));
+    const ctx: VirtualEmbyContext = { repository: repo, resolveDownloadLink: resolveLink };
+
+    // Baseline: no whitelist → the seeded movie exposes both the 115 and the Quark copy.
+    {
+      const res = await handleVirtualEmbyRequest(
+        makeReq("POST", "/Items/mov_550/PlaybackInfo", { token: ownerToken }),
+        ctx,
+      );
+      expect(statusOf(res)).toBe(200);
+      if (res.kind === "json") {
+        const sources = (res.body as { MediaSources: Array<{ Name: string }> }).MediaSources;
+        expect(sources.length).toBeGreaterThanOrEqual(2);
+      }
+    }
+
+    // Restrict publishing to 115 only.
+    await repo.setAccountSetting(
+      DEFAULT_ACCOUNT_ID,
+      PUBLISH_DRIVE_PROVIDERS_SETTING_KEY,
+      JSON.stringify(["pan115"]),
+    );
+
+    // PlaybackInfo now lists exactly one source, and it is the 302 direct-link 115 copy.
+    const restricted = await handleVirtualEmbyRequest(
+      makeReq("POST", "/Items/mov_550/PlaybackInfo", { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(restricted)).toBe(200);
+    let quarkSourceId: string | null = null;
+    if (restricted.kind === "json") {
+      const sources = (restricted.body as { MediaSources: Array<{ Id: string; Name: string }> })
+        .MediaSources;
+      expect(sources).toHaveLength(1);
+      expect(sources[0]?.Name).toContain("直链");
+      expect(sources[0]?.Name).not.toContain("代理");
+      quarkSourceId = encodeEmbyMediaSourceId("cs_quark", "f_qk_fc");
+    }
+    expect(quarkSourceId).not.toBeNull();
+
+    // A Quark MediaSourceId that is no longer published must not resolve — and must not
+    // reach resolveDownloadLink (no cloud API call for a hidden drive).
+    resolveLink.mockClear();
+    const hiddenStream = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Videos/mov_550/stream", {
+        token: ownerToken,
+        query: { MediaSourceId: quarkSourceId! },
+      }),
+      ctx,
+    );
+    expect(statusOf(hiddenStream)).not.toBe(200);
+    expect(resolveLink).not.toHaveBeenCalledWith(
+      expect.objectContaining({ storage: expect.objectContaining({ provider: "quark" }) }),
+    );
+
+    // Clearing the whitelist restores the multi-drive library.
+    await repo.setAccountSetting(
+      DEFAULT_ACCOUNT_ID,
+      PUBLISH_DRIVE_PROVIDERS_SETTING_KEY,
+      JSON.stringify([]),
+    );
+    const restored = await handleVirtualEmbyRequest(
+      makeReq("POST", "/Items/mov_550/PlaybackInfo", { token: ownerToken }),
+      ctx,
+    );
+    if (restored.kind === "json") {
+      const sources = (restored.body as { MediaSources: unknown[] }).MediaSources;
+      expect(sources.length).toBeGreaterThanOrEqual(2);
     }
   });
 });

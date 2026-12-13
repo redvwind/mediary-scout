@@ -103,6 +103,7 @@ import {
   isVirtualEmbyEnabled,
   MEDIA_SERVER_SETTING_KEYS,
   parseMediaServerDelaySeconds,
+  PUBLISH_DRIVE_PROVIDERS_SETTING_KEY,
   resolveInitialSelectionPreferenceText,
 } from "@media-track/workflow";
 import { isDemoMode } from "../../lib/demo-mode";
@@ -959,6 +960,28 @@ async function VirtualEmbySection() {
   const token = enabled ? await ensureVirtualEmbyToken(repository, accountId) : "";
   const initialServerUrl = resolveRequestOrigin(hdrs);
 
+  // Publish whitelist + the drives the owner can pick from. Only provider + label are sent to
+  // the client — never credentials. `connectedStorage` rows carry no payload here.
+  const [publishProvidersRaw, connectedStorages] = await Promise.all([
+    repository.getAccountSetting(accountId, PUBLISH_DRIVE_PROVIDERS_SETTING_KEY),
+    repository.listConnectedStorages(accountId).catch(() => []),
+  ]);
+  const publishProviders: string[] = (() => {
+    if (!publishProvidersRaw) return [];
+    try {
+      const parsed: unknown = JSON.parse(publishProvidersRaw);
+      return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === "string") : [];
+    } catch {
+      return [];
+    }
+  })();
+  const availableDrives = connectedStorages.map((s) => ({
+    id: s.id,
+    provider: s.provider,
+    label: s.label,
+    status: s.status,
+  }));
+
   return (
     <section id="virtual-emby" className="panel" style={{ maxWidth: 720 }}>
       <div className="panel-header">
@@ -983,6 +1006,8 @@ async function VirtualEmbySection() {
         unindexedSeasons={summaryState.value.unindexedSeasons}
         unindexedCountError={summaryState.error}
         initialBackfillStatus={initialBackfillStatus}
+        initialPublishProviders={publishProviders}
+        availableDrives={availableDrives}
       />
     </section>
   );
