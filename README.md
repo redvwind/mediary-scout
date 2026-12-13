@@ -143,10 +143,17 @@ docker compose up -d
 | 方案 | 做法 | 代价 |
 |---|---|---|
 | A. 优先找 115 分享链 | 同片若在 115 也有分享，直接 `receiveShare` 秒转 | 实现简单；但「只有夸克有」的片子救不了 |
-| B. 接 115 开放平台上传 API | 走官方 OpenAPI 上传 | 需开发者权限；`cas_rapid=false` 严格秒传不可用 |
+| B. 经 OpenList 走 115 秒传 | 夸克侧算 SHA1 → 拼种子 → `POST /api/fs/seed/rapid_upload` | 需自建 OpenList；命中时不落盘不耗带宽 |
 | C. 下载到 NAS 再上传 | 夸克直链 → NAS → 上传 115 | 吃带宽磁盘，大文件慢，但通用 |
 
-事实依据：`Pan115StorageApi` 只有 `receiveShare`（分享链转存）与 `addOfflineTask`（磁力离线），**没有文件上传能力**。605 KB 小样已验过 SHA-256 中转一致，大文件待测。
+事实依据：
+
+- **115 Open 支持 SHA1 秒传。** `drivers/115_open` 的 `Put()` 内建 `UploadInit{FileID: 整文件 SHA1, PreID: 128 KiB 前缀 SHA1}`；115 返回 `status 2` 即命中，文件直接落到账号内，不传内容。
+- **需要两步握手。** 115 对已识别哈希的请求回 `status 6/7/8`，给出区间 `SignCheck` 与 `SignKey`；须再发一次带 `SignKey` + 该区间 SHA1（`SignVal`）的 `UploadInit` 才转 `status 2`。处理不当会让所有「云端已有」的文件报失败。
+- `Pan115StorageApi`（Scout 内置的分享链/离线接口）确实只有 `receiveShare` 与 `addOfflineTask`，但**这不等于 115 没有上传能力** —— 上传与秒传要走 115 开放平台，Scout 侧通过 OpenList 复用，不必自己实现协议。
+- **实测**（2026-12-13）：1.5 GiB 文件真传 115 → 删除 → 种子秒传，`{"method":"rapid_upload"}`，9.3 s，复核云端 1610612736 字节且 SHA1 一致，零重传。
+- **源必须是代理型存储**：OpenList 的 SSRF 校验要求 302 同 host，115 自己的 `/d/` 会 302 到 `*.115cdn.net` 被拦；夸克与 Local 的 `/d/` 是 206 代理流，可用。
+- 大文件需放开 OpenList 的 `seed_max_content_size`（默认 1 GiB，本实例设 100 GiB）。
 
 ### 阶段 4：端到端验收
 
@@ -158,7 +165,9 @@ docker compose up -d
 
 - **2026-12-13** —— 阶段 1 完成，[PR #1](https://github.com/redvwind/mediary-scout/pull/1) 已提交，CI 全绿（含真 Postgres 16 下的 `.pg.test.ts`）。
 - **2026-12-13** —— 阶段 2 完成，[PR #2](https://github.com/redvwind/mediary-scout/pull/2)（stacked on #1），新增 11 个单测，全量 5127 passed。
-- **2026-12-13** —— 阶段 3 前置完成：候选「无可用盘」标记（仍随 #2 分支），新增 4 个单测。跨盘搬运受 115 无上传 API 限制，方案待定。
+- **2026-12-13** —— 阶段 3 前置完成：候选「无可用盘」标记（随 #2 合入），新增 4 个单测。
+- **2026-12-13** —— 阶段 2/3 前置均合入 `main`（#1 `999e34c1`、#2 `839b6a42`、#3 `46474f30`）。
+- **2026-12-13** —— 方案 B 可行性实测通过：OpenList 种子秒传 1.5 GiB 真机命中，零重传（见上「事实依据」）。跨盘搬运不再受「115 无上传能力」限制。
 
 ## 免责声明
 
