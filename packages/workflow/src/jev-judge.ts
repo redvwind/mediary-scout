@@ -46,7 +46,7 @@ export interface JevJudge {
  *  either place would let the audit trail name a model that was never asked for.
  *  jev-client re-exports it, so `import { JEV_MODEL } from "./jev-client.js"` (and the
  *  web probe's package-level import) keep resolving. */
-export const JEV_MODEL = "jev-latest";
+export const JEV_MODEL = process.env.JEV_MODEL_ID?.trim() || "jev-latest";
 
 /** Below this the candidate is dropped before the agent sees it. Reliability curve on
  *  9,958 titled production candidates: agent-selected rate in [0,0.3) is exactly 0%. */

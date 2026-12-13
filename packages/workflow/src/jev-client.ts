@@ -13,9 +13,9 @@ export { JEV_MODEL };
  *  256k now, so a bigger chunk is possible; nobody has re-run the eval at a
  *  larger size, and context rot grows with the state, so leave 150 until someone
  *  does. Chunks run in parallel. */
-export const JEV_CHUNK_SIZE = 150;
+export const JEV_CHUNK_SIZE = 80;
 /** p90 was 0.9s over OpenRouter, 1.1s for a 322-candidate batch. 8s is a wide ceiling. */
-export const JEV_TIMEOUT_MS = 8_000;
+export const JEV_TIMEOUT_MS = 45_000;
 
 export interface JevClientConfig {
   apiKey: string;

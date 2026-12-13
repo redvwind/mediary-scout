@@ -115,6 +115,10 @@ services:
       # 在 .env 里设 MEDIA_TRACK_AGENT_LOG=1 自行启用(env_file 已加载 .env)。
     # Optional overrides (TMDB/115/LLM/Prowlarr/CID). Missing file is fine —
     # everything has a default or is configured in the 设置 page.
+    # EO 的 JEV 网关：本地 DNS 解析到 43.159.104.94（广州，此线路 100% 丢包），
+    # 固定到阿里 DNS 给出的就近节点 183.204.64.57（16ms）。节点失效时改这里。
+    extra_hosts:
+      - "ai-gateway.edgeone.link:183.204.64.57"
     env_file:
       - path: .env
         required: false
