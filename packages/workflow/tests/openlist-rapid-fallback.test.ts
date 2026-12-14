@@ -9,7 +9,7 @@ function candidate(): ResourceCandidate {
     snapshotId: "snap_1",
     index: 0,
     title: "低俗小说 (1994)",
-    type: "share",
+    type: "115",
     source: "pansou",
     providerPayload: { url: "https://115.com/s/abc" },
   };

@@ -562,6 +562,11 @@ export interface EpisodeCopy {
   fileStatus?: EpisodeCopyFileStatus;
   /** ISO timestamp when physical availability was last verified/updated. */
   verifiedAt?: string | null;
+  /** The name the file actually landed under on this drive. Needed by the
+   *  cross-drive 秒传 path: a 115 rapid upload must point OpenList at the REAL
+   *  file name on the source mount (a Quark save may land `name(1).ext`).
+   *  Absent on legacy rows and non-video copies. */
+  fileName?: string | null;
 }
 
 /** Per-account watch progress & played state, synced by Virtual Emby and shown in the UI. */

@@ -1,3 +1,4 @@
+import { createRapidFallbackFromEnv } from "./openlist-rapid-wiring.js";
 import {
   createProtectedStorage115Executor,
   Storage115Executor,
@@ -11,6 +12,7 @@ import {
   type Pan115CookieClientOptions,
   type Pan115FetchJson,
 } from "./pan115-cookie-client.js";
+import type { RapidFallbackPort } from "./storage-115-executor.js";
 
 export interface ProtectedPan115CookieStorageExecutorFromEnvOptions {
   env?: Record<string, string | undefined>;
@@ -18,6 +20,12 @@ export interface ProtectedPan115CookieStorageExecutorFromEnvOptions {
   apiGuard?: Pan115ApiGuard;
   apiGuardOptions?: Pan115ApiGuardOptions;
   listLimit?: number;
+  /** 秒传 (rapid-upload) fallback. When set, `transfer()` tries a hash-only
+   *  landing BEFORE spending 115 transfer budget. Omitted ⇒ behaviour is
+   *  byte-identical to before this option existed. The env-driven fallback is
+   *  attached by `attachRapidFallbackFromEnv` (it needs the executor's own
+   *  listing, which only exists after construction). */
+  rapidFallback?: RapidFallbackPort;
 }
 
 export function createProtectedPan115CookieStorageExecutorFromEnv(
@@ -44,7 +52,26 @@ export function createProtectedPan115CookieStorageExecutorFromEnv(
   if (options.apiGuardOptions !== undefined) {
     executorOptions.apiGuardOptions = options.apiGuardOptions;
   }
-  return createProtectedStorage115Executor(executorOptions);
+  // The rapid fallback must LIST the 115 directory it just landed into, and that
+  // listing lives on the executor we are about to build — a construction cycle.
+  // Break it with a late-bound thunk: the fallback stores the closure and only
+  // calls it at transfer time, long after `executor` is assigned.
+  let executor: Storage115Executor | null = null;
+  const wiringRapid = options.rapidFallback
+    ? options.rapidFallback
+    : createRapidFallbackFromEnv(env, {
+        listLanded: async (directoryId: string) => {
+          if (!executor) {
+            return [];
+          }
+          return executor.listVideoFiles(directoryId);
+        },
+      });
+  if (wiringRapid) {
+    executorOptions.rapidFallback = wiringRapid;
+  }
+  executor = createProtectedStorage115Executor(executorOptions);
+  return executor;
 }
 
 /**
