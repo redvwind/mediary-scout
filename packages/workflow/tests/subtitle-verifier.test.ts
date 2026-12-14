@@ -1,0 +1,208 @@
+import { describe, expect, it } from "vitest";
+import {
+  episodeCodeFromName,
+  matchAnyTitle,
+  parseSrtCues,
+  seasonNumberFromName,
+  verifySubtitleAgainstTarget,
+  yearFromName,
+  VERIFICATION_LIMITS,
+  type SubtitleTargetFacts,
+} from "../src/subtitle-verifier.js";
+
+function srt(cues: Array<{ start: string; end: string; text: string }>): string {
+  return cues
+    .map((cue, index) => `${index + 1}\n${cue.start} --> ${cue.end}\n${cue.text}`)
+    .join("\n\n");
+}
+
+/** A subtitle that should pass every check for S01E02 of a 45-minute episode. */
+function goodSrt(): string {
+  const cues = [];
+  for (let i = 0; i < 60; i += 1) {
+    const startSec = 10 + i * 40;
+    cues.push({
+      start: `00:${String(Math.floor(startSec / 60)).padStart(2, "0")}:${String(startSec % 60).padStart(2, "0")},000`,
+      end: `00:${String(Math.floor((startSec + 5) / 60)).padStart(2, "0")}:${String((startSec + 5) % 60).padStart(2, "0")},000`,
+      text: `这是第 ${i + 1} 条测试字幕，内容足够长以避免被判为占位。`,
+    });
+  }
+  return srt(cues);
+}
+
+const tvTarget: SubtitleTargetFacts = {
+  titles: ["槲寄生谋杀案", "The Mistletoe Murder"],
+  year: 2024,
+  mediaType: "tv",
+  episodeCode: "S01E02",
+  seasonNumber: 1,
+};
+
+describe("parseSrtCues", () => {
+  it("parses cues, counts CJK, and reports no timeline issues on clean input", () => {
+    const doc = parseSrtCues(goodSrt());
+    expect(doc.cues).toHaveLength(60);
+    expect(doc.cjkRatio).toBeGreaterThan(0.5);
+    expect(doc.characterCount).toBeGreaterThan(200);
+    expect(doc.timelineIssues).toEqual([]);
+  });
+
+  it("strips a BOM and normalises CRLF", () => {
+    const doc = parseSrtCues(`\uFEFF1\r\n00:00:01,000 --> 00:00:03,000\r\n你好\r\n`);
+    expect(doc.cues).toHaveLength(1);
+    expect(doc.cues[0]?.text).toBe("你好");
+  });
+
+  it("flags an inverted cue", () => {
+    const doc = parseSrtCues(`1\n00:00:05,000 --> 00:00:01,000\n倒置\n`);
+    expect(doc.timelineIssues.length).toBeGreaterThan(0);
+  });
+
+  it("records an unparseable timestamp rather than silently dropping the file", () => {
+    const doc = parseSrtCues(`1\nnot a timestamp\n文本\n`);
+    expect(doc.timelineIssues[0]).toContain("无法解析时间戳");
+  });
+});
+
+describe("verifySubtitleAgainstTarget", () => {
+  it("accepts a well-formed episode subtitle", () => {
+    const result = verifySubtitleAgainstTarget({
+      document: parseSrtCues(goodSrt()),
+      target: tvTarget,
+      fileName: "槲寄生谋杀案.The.Mistletoe.Murder.S01E02.zh.srt",
+      videoDurationMs: 45 * 60 * 1000,
+    });
+    expect(result.verdict).toBe("accept");
+    expect(result.findings).toEqual([]);
+  });
+
+  it("rejects a subtitle with too few cues", () => {
+    const doc = parseSrtCues(`1\n00:00:01,000 --> 00:00:03,000\n只有一条\n`);
+    const result = verifySubtitleAgainstTarget({
+      document: doc,
+      target: tvTarget,
+      fileName: "槲寄生谋杀案.S01E02.srt",
+    });
+    expect(result.verdict).toBe("reject");
+    expect(result.findings.map((f) => f.code)).toContain("SUBTITLE_TOO_FEW_CUES");
+  });
+
+  it("rejects an English-only subtitle for a Chinese target", () => {
+    const englishOnly = parseSrtCues(
+      srt(
+        Array.from({ length: 60 }, (_, i) => ({
+          start: `00:${String(i).padStart(2, "0")}:00,000`,
+          end: `00:${String(i).padStart(2, "0")}:05,000`,
+          text: "This is an English subtitle line for testing purposes only.",
+        })),
+      ),
+    );
+    const result = verifySubtitleAgainstTarget({
+      document: englishOnly,
+      target: tvTarget,
+      fileName: "槲寄生谋杀案.S01E02.en.srt",
+    });
+    expect(result.verdict).toBe("reject");
+    expect(result.findings.map((f) => f.code)).toContain("SUBTITLE_NOT_CHINESE");
+  });
+
+  it("rejects a subtitle whose name says a different episode", () => {
+    const result = verifySubtitleAgainstTarget({
+      document: parseSrtCues(goodSrt()),
+      target: tvTarget,
+      fileName: "槲寄生谋杀案.S01E05.zh.srt",
+    });
+    expect(result.verdict).toBe("reject");
+    expect(result.findings.map((f) => f.code)).toContain("SUBTITLE_EPISODE_MISMATCH");
+  });
+
+  it("only warns when the file name carries no episode marker", () => {
+    const result = verifySubtitleAgainstTarget({
+      document: parseSrtCues(goodSrt()),
+      target: tvTarget,
+      fileName: "槲寄生谋杀案.zh.srt",
+    });
+    expect(result.verdict).toBe("uncertain");
+    expect(result.findings.map((f) => f.code)).toContain("SUBTITLE_NO_EPISODE_MARKER");
+  });
+
+  it("rejects a season mismatch", () => {
+    const result = verifySubtitleAgainstTarget({
+      document: parseSrtCues(goodSrt()),
+      target: tvTarget,
+      fileName: "槲寄生谋杀案.S02E02.zh.srt",
+    });
+    expect(result.findings.map((f) => f.code)).toContain("SUBTITLE_SEASON_MISMATCH");
+    expect(result.verdict).toBe("reject");
+  });
+
+  it("rejects a year that is clearly another production", () => {
+    const result = verifySubtitleAgainstTarget({
+      document: parseSrtCues(goodSrt()),
+      target: tvTarget,
+      fileName: "槲寄生谋杀案.The.Mistletoe.Murder.1998.S01E02.zh.srt",
+    });
+    expect(result.findings.map((f) => f.code)).toContain("SUBTITLE_YEAR_MISMATCH");
+  });
+
+  it("rejects a truncated subtitle against a known video duration", () => {
+    const result = verifySubtitleAgainstTarget({
+      document: parseSrtCues(goodSrt()), // ends around 40 minutes... but treat as 2h video
+      target: tvTarget,
+      fileName: "槲寄生谋杀案.S01E02.zh.srt",
+      videoDurationMs: 180 * 60 * 1000,
+    });
+    expect(result.findings.map((f) => f.code)).toContain("SUBTITLE_TRUNCATED");
+  });
+
+  it("blocks a tv target with no episode code at all", () => {
+    const result = verifySubtitleAgainstTarget({
+      document: parseSrtCues(goodSrt()),
+      target: { ...tvTarget, episodeCode: undefined },
+      fileName: "槲寄生谋杀案.S01E02.zh.srt",
+    });
+    expect(result.findings.map((f) => f.code)).toContain("SUBTITLE_TARGET_MISSING_EPISODE");
+    expect(result.verdict).toBe("reject");
+  });
+
+  it("does not enforce episode/series rules for a movie", () => {
+    const result = verifySubtitleAgainstTarget({
+      document: parseSrtCues(goodSrt()),
+      target: { titles: ["低俗小说", "Pulp Fiction"], year: 1994, mediaType: "movie" },
+      fileName: "Pulp.Fiction.1994.zh.srt",
+    });
+    expect(result.verdict).toBe("accept");
+  });
+
+  it("respects the exported limits", () => {
+    const doc = parseSrtCues(goodSrt());
+    expect(doc.cues.length).toBeGreaterThanOrEqual(VERIFICATION_LIMITS.minCues);
+  });
+});
+
+describe("name helpers", () => {
+  it("extracts S01E02 in several spellings", () => {
+    expect(episodeCodeFromName("Show.S01E02.zh.srt")).toBe("S01E02");
+    expect(episodeCodeFromName("Show s1e2.srt")).toBe("S01E02");
+    expect(episodeCodeFromName("某剧 第07集.srt")).toBe("S01E07");
+    expect(episodeCodeFromName("no code here.srt")).toBeNull();
+  });
+
+  it("extracts the season", () => {
+    expect(seasonNumberFromName("Show.S03E01.srt")).toBe(3);
+    expect(seasonNumberFromName("Show Season 2.srt")).toBe(2);
+    expect(seasonNumberFromName("某剧 第4季.srt")).toBe(4);
+    expect(seasonNumberFromName("Show.srt")).toBeNull();
+  });
+
+  it("extracts the year", () => {
+    expect(yearFromName("Pulp.Fiction.1994.zh.srt")).toBe(1994);
+    expect(yearFromName("no year.srt")).toBeNull();
+  });
+
+  it("matches a title regardless of punctuation and case", () => {
+    expect(matchAnyTitle("PULP FICTION 1994.srt", ["Pulp Fiction"])).toBe("match");
+    expect(matchAnyTitle("低俗小说.1994.srt", ["低俗小说"])).toBe("match");
+    expect(matchAnyTitle("unrelated.srt", ["低俗小说"])).toBe("none");
+  });
+});

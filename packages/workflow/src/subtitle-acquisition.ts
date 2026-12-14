@@ -1,0 +1,337 @@
+/**
+ * Automatic subtitle acquisition — the layer that closes the loop from
+ * "an episode landed on a drive" to "a verified Chinese subtitle sits in
+ * local_subtitles".
+ *
+ * Everything below is orchestration over parts that already exist and are
+ * already tested:
+ *   - `AssrtProviderPort`            (search + detail; never throws)
+ *   - `resolveSubtitleTargetForFile` (SxxEyy mapping, the hard part)
+ *   - `ingestAssrtSubtitlePackage`   (download → decode → dedupe → atomic write)
+ * plus `subtitle-verifier` for the gate.
+ *
+ * The philosophy is the one the whole subtitle effort is built on: NO SUBTITLE
+ * IS BETTER THAN A WRONG SUBTITLE. So the flow is search → rank → VERIFY →
+ * land, and a candidate that cannot be verified is simply not landed.
+ */
+
+import type { MediaType } from "./domain.js";
+import type { AssrtCandidate, AssrtSubtitleFile } from "./subtitle-provider.js";
+import {
+  episodeCodeFromName,
+  parseSrtCues,
+  seasonNumberFromName,
+  verifySubtitleAgainstTarget,
+  type SubtitleTargetFacts,
+  type SubtitleVerificationResult,
+} from "./subtitle-verifier.js";
+
+/** Files small enough to fetch for verification without a size guard worry. */
+const MAX_VERIFY_BYTES = 4 * 1024 * 1024;
+
+export interface SubtitleAcquisitionTarget {
+  accountId: string;
+  tmdbId: number;
+  mediaType: MediaType;
+  /** Titles we can search with, best first (zh name, then original). */
+  searchTitles: readonly string[];
+  target: SubtitleTargetFacts;
+  /** Episode/season context, when the caller has it. */
+  targetSeasonNumber?: number;
+  targetEpisodeCode?: string;
+  allowedSeasons?: readonly number[];
+  defaultSeasonNumber?: number;
+}
+
+export interface SubtitleAcquisitionPorts {
+  search(keyword: string): Promise<AssrtCandidate[]>;
+  detail(candidateId: number): Promise<AssrtSubtitleFile[]>;
+  /** Fetch bytes for verification only (the landing path re-downloads). */
+  fetchBytes(url: string): Promise<Buffer>;
+  /** The existing ingest. Returns at least a landed count. */
+  ingest(input: {
+    accountId: string;
+    tmdbId: number;
+    mediaType: MediaType;
+    candidateId: number;
+    files: readonly AssrtSubtitleFile[];
+    targetSeasonNumber?: number;
+    targetEpisodeCode?: string;
+    allowedSeasons?: readonly number[];
+    defaultSeasonNumber?: number;
+  }): Promise<{ status: string; landedCount: number; error?: string }>;
+}
+
+export interface SubtitleAcquisitionOutcome {
+  status: "landed" | "no_verified_candidate" | "no_candidate";
+  landedCount: number;
+  /** Why the run ended as it did — always populated for no_/failed outcomes. */
+  reason: string;
+  /** Verification trail, kept so a bad auto-decision can be audited. */
+  considered: Array<{
+    candidateId: number;
+    title: string;
+    lang: string;
+    verdict: string | "error";
+    findings: readonly { code: string; detail: string }[];
+  }>;
+}
+
+export interface SubtitleAcquisitionOptions {
+  /** Cap candidates examined per title — ASSRT is rate limited. */
+  maxCandidates?: number;
+  /** Stop looking after this many verifications pass. */
+  maxLandings?: number;
+  /** Reject a subtitle whose file name omits the episode code, when the caller
+   *  knows the target episode. Off by default: single-file packages are normal. */
+  requireEpisodeMarker?: boolean;
+}
+
+/**
+ * Search → rank → verify → land. Never throws for "found nothing"; that is a
+ * normal outcome the caller reports.
+ */
+export async function acquireSubtitlesForTarget(
+  ports: SubtitleAcquisitionPorts,
+  input: SubtitleAcquisitionTarget,
+  options: SubtitleAcquisitionOptions = {},
+): Promise<SubtitleAcquisitionOutcome> {
+  const maxCandidates = options.maxCandidates ?? 6;
+  const maxLandings = options.maxLandings ?? 1;
+  const considered: SubtitleAcquisitionOutcome["considered"] = [];
+
+  // --- search: try each title until something comes back ----------------
+  const candidates: AssrtCandidate[] = [];
+  for (const title of input.searchTitles) {
+    const trimmed = title.trim();
+    if (trimmed.length === 0) {
+      continue;
+    }
+    let found: AssrtCandidate[] = [];
+    try {
+      found = await ports.search(trimmed);
+    } catch {
+      found = [];
+    }
+    candidates.push(...found);
+    if (candidates.length >= maxCandidates) {
+      break;
+    }
+  }
+
+  if (candidates.length === 0) {
+    return {
+      status: "no_candidate",
+      landedCount: 0,
+      reason: "字幕源未返回任何候选",
+      considered,
+    };
+  }
+
+  const ranked = rankCandidates(dedupeById(candidates), input.target).slice(0, maxCandidates);
+
+  let landedCount = 0;
+  // --- verify then land, best candidate first --------------------------
+  for (const candidate of ranked) {
+    let files: AssrtSubtitleFile[] = [];
+    try {
+      files = await ports.detail(candidate.id);
+    } catch {
+      considered.push({
+        candidateId: candidate.id,
+        title: candidate.title,
+        lang: candidate.lang,
+        verdict: "error",
+        findings: [{ code: "SUBTITLE_DETAIL_FAILED", detail: "无法获取字幕文件列表" }],
+      });
+      continue;
+    }
+    if (files.length === 0) {
+      considered.push({
+        candidateId: candidate.id,
+        title: candidate.title,
+        lang: candidate.lang,
+        verdict: "error",
+        findings: [{ code: "SUBTITLE_DETAIL_EMPTY", detail: "字幕包内没有文件" }],
+      });
+      continue;
+    }
+
+    // Verification needs the bytes of ONE representative file. A zip is not
+    // worth unpacking here — the ingest path handles archives, and guessing
+    // which member to inspect would reintroduce the fuzzy matching this whole
+    // module exists to avoid.
+    const probe = pickProbeFile(files);
+    if (!probe) {
+      considered.push({
+        candidateId: candidate.id,
+        title: candidate.title,
+        lang: candidate.lang,
+        verdict: "error",
+        findings: [{ code: "SUBTITLE_PROBE_UNSUPPORTED", detail: "包内无可直接检验的文本字幕" }],
+      });
+      continue;
+    }
+
+    let verification: SubtitleVerificationResult;
+    try {
+      const bytes = await ports.fetchBytes(probe.url);
+      if (bytes.byteLength > MAX_VERIFY_BYTES) {
+        considered.push({
+          candidateId: candidate.id,
+          title: candidate.title,
+          lang: candidate.lang,
+          verdict: "error",
+          findings: [{ code: "SUBTITLE_PROBE_TOO_LARGE", detail: "字幕文件过大，跳过检验" }],
+        });
+        continue;
+      }
+      const document = parseSrtCues(decodeSubtitleText(bytes));
+      verification = verifySubtitleAgainstTarget({
+        document,
+        target: input.target,
+        fileName: probe.filename,
+      });
+    } catch {
+      considered.push({
+        candidateId: candidate.id,
+        title: candidate.title,
+        lang: candidate.lang,
+        verdict: "error",
+        findings: [{ code: "SUBTITLE_PROBE_FAILED", detail: "下载或解析字幕失败" }],
+      });
+      continue;
+    }
+
+    considered.push({
+      candidateId: candidate.id,
+      title: candidate.title,
+      lang: candidate.lang,
+      verdict: verification.verdict,
+      findings: verification.findings.map((finding) => ({ code: finding.code, detail: finding.detail })),
+    });
+
+    if (verification.verdict === "reject") {
+      continue;
+    }
+    if (options.requireEpisodeMarker && input.targetEpisodeCode) {
+      const marker = episodeCodeFromName(probe.filename);
+      if (marker !== input.targetEpisodeCode) {
+        continue;
+      }
+    }
+
+    // --- land it --------------------------------------------------------
+    let result: { status: string; landedCount: number; error?: string };
+    try {
+      result = await ports.ingest({
+        accountId: input.accountId,
+        tmdbId: input.tmdbId,
+        mediaType: input.mediaType,
+        candidateId: candidate.id,
+        files,
+        ...(input.targetSeasonNumber !== undefined ? { targetSeasonNumber: input.targetSeasonNumber } : {}),
+        ...(input.targetEpisodeCode !== undefined ? { targetEpisodeCode: input.targetEpisodeCode } : {}),
+        ...(input.allowedSeasons !== undefined ? { allowedSeasons: input.allowedSeasons } : {}),
+        ...(input.defaultSeasonNumber !== undefined ? { defaultSeasonNumber: input.defaultSeasonNumber } : {}),
+      });
+    } catch {
+      result = { status: "failed", landedCount: 0, error: "落盘异常" };
+    }
+
+    if (result.landedCount > 0) {
+      landedCount += result.landedCount;
+      if (landedCount >= maxLandings) {
+        return { status: "landed", landedCount, reason: "已落盘校验通过的字幕", considered };
+      }
+    }
+  }
+
+  return {
+    status: landedCount > 0 ? "landed" : "no_verified_candidate",
+    landedCount,
+    reason:
+      landedCount > 0
+        ? "已落盘校验通过的字幕"
+        : "所有候选均未通过校验（宁缺毋错），未落盘任何字幕",
+    considered,
+  };
+}
+
+/**
+ * Rank candidates best-first using only signals we actually have.
+ *
+ * Deliberately NOT an LLM judgement: the verifier is what decides. Ranking only
+ * decides the ORDER we spend verifications in, so a cheap heuristic is correct
+ * here and keeps the module deterministic.
+ */
+export function rankCandidates(
+  candidates: readonly AssrtCandidate[],
+  target: SubtitleTargetFacts,
+): AssrtCandidate[] {
+  const scored = candidates.map((candidate) => {
+    let score = 0;
+    // Chinese caption preference: 双语/简/中 beat 英.
+    if (/双语|简体|简|中/.test(candidate.lang)) score += 30;
+    if (/繁/.test(candidate.lang)) score += 10;
+    if (/英|english/i.test(candidate.lang) && !/中/.test(candidate.lang)) score -= 20;
+    // Community votes are the closest thing to "this one is right".
+    score += Math.min(candidate.voteScore ?? 0, 20);
+    // Episode/season agreement in the TITLE string is a strong hint.
+    if (target.episodeCode) {
+      const titleEpisode = episodeCodeFromName(candidate.title);
+      if (titleEpisode === target.episodeCode) score += 40;
+    }
+    if (target.seasonNumber !== undefined) {
+      const titleSeason = seasonNumberFromName(candidate.title);
+      if (titleSeason === target.seasonNumber) score += 15;
+    }
+    return { candidate, score };
+  });
+  scored.sort((a, b) => b.score - a.score);
+  return scored.map((entry) => entry.candidate);
+}
+
+function dedupeById(candidates: readonly AssrtCandidate[]): AssrtCandidate[] {
+  const seen = new Set<number>();
+  const out: AssrtCandidate[] = [];
+  for (const candidate of candidates) {
+    if (seen.has(candidate.id)) continue;
+    seen.add(candidate.id);
+    out.push(candidate);
+  }
+  return out;
+}
+
+function pickProbeFile(files: readonly AssrtSubtitleFile[]): AssrtSubtitleFile | null {
+  for (const file of files) {
+    if (/\.(srt|ass|ssa|vtt)$/i.test(file.filename)) {
+      return file;
+    }
+  }
+  return null;
+}
+
+/** Subtitle bytes → text. BOM-sniffed; GB18030 guessed via the decode fallback. */
+export function decodeSubtitleText(bytes: Buffer): string {
+  const head = bytes.subarray(0, 4);
+  if (head[0] === 0xff && head[1] === 0xfe) {
+    return new TextDecoder("utf-16le").decode(bytes.subarray(2));
+  }
+  if (head[0] === 0xfe && head[1] === 0xff) {
+    return new TextDecoder("utf-16be").decode(bytes.subarray(2));
+  }
+  if (head[0] === 0xef && head[1] === 0xbb && head[2] === 0xbf) {
+    return new TextDecoder("utf-8").decode(bytes.subarray(3));
+  }
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    // GB18030 supersedes GBK/GB2312 and is what most Chinese subtitle sites emit.
+    try {
+      return new TextDecoder("gb18030").decode(bytes);
+    } catch {
+      return new TextDecoder("utf-8").decode(bytes);
+    }
+  }
+}
