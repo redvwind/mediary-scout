@@ -15,6 +15,11 @@ import { runAcquisitionV2Workflow, type RunAcquisitionV2WorkflowRequest } from "
 import { getQualityGuidance, getSearchRecipe, searchProfile } from "./search-profile.js";
 import { cleanSelectionPreferenceForPrompt } from "../selection-preference.js";
 import type { AgentToolEvent } from "./activity.js";
+import {
+  episodesFromObtained,
+  sweepSubtitlesForLandedEpisodes,
+} from "../subtitle-sweep.js";
+import type { SubtitleAcquisitionPorts } from "../subtitle-acquisition.js";
 
 function defaultNowIso(): string {
   return new Date().toISOString();
@@ -74,6 +79,15 @@ export interface RunTvAcquisitionV2Request {
   drives?: AcquisitionDriveContext[];
   /** Persisted proof that this season's 追完 was already published on a drive. */
   completionAlreadyNotified?: boolean;
+  /** Automatic post-run subtitle sweep. Undefined = no sweep (the default).
+   *  Runs AFTER the run result is bridged, is best-effort, and never changes the
+   *  acquisition outcome. Skipped for replacement runs. */
+  subtitleSweep?: {
+    ports: SubtitleAcquisitionPorts;
+    accountId: string;
+    /** Cap episodes examined per run (subtitle-source quota). Default 6. */
+    maxEpisodes?: number;
+  };
   onProgress?: (event: AgentToolEvent) => void;
   now?: () => string;
 }
@@ -146,5 +160,53 @@ export async function runTvAcquisitionV2(request: RunTvAcquisitionV2Request): Pr
       ? {}
       : { completionAlreadyNotified: request.completionAlreadyNotified }),
   });
+
+  // Automatic subtitle sweep for what this run actually landed.
+  //
+  // Deliberately AFTER the bridge and deliberately best-effort: subtitles are an
+  // enhancement to a finished acquisition and must never change its outcome. It
+  // is also skipped for a replacement run (the user asked about one episode) and
+  // when no subtitle sweep port is configured.
+  if (request.subtitleSweep && !v2.replacement && v2.obtained.length > 0) {
+    try {
+      const results = [];
+      for (const season of request.seasons) {
+        const seasonEpisodes = episodesFromObtained(v2.obtained, season.seasonNumber);
+        if (seasonEpisodes.length === 0) {
+          continue;
+        }
+        results.push(
+          await sweepSubtitlesForLandedEpisodes(
+            request.subtitleSweep.ports,
+            {
+              accountId: request.subtitleSweep.accountId,
+              tmdbId: request.title.tmdbId,
+              mediaType: request.title.type === "anime" ? "anime" : "tv",
+              searchTitles: [request.title.title, ...(request.title.aliases ?? [])].filter(
+                (title) => title.trim().length > 0,
+              ),
+              ...(request.title.year ? { year: request.title.year } : {}),
+              episodes: seasonEpisodes,
+              allowedSeasons: request.seasons.map((entry) => entry.seasonNumber),
+            },
+            request.subtitleSweep.maxEpisodes === undefined
+              ? {}
+              : { maxEpisodes: request.subtitleSweep.maxEpisodes },
+          ),
+        );
+      }
+      for (const result of results) {
+        for (const note of result.notes) {
+          console.log(`[subtitle-sweep] run=${request.workflowRunId} ${note}`);
+        }
+      }
+    } catch (error) {
+      // A sweep failure is noise, not a run failure.
+      console.log(
+        `[subtitle-sweep] run=${request.workflowRunId} skipped: ${error instanceof Error ? error.message.slice(0, 120) : "unknown"}`,
+      );
+    }
+  }
+
   return v2.replacement ? { ...bridged, replacement: v2.replacement } : bridged;
 }

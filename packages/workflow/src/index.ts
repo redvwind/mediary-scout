@@ -40,6 +40,7 @@ export * from "./openlist-rapid-client.js";
 export * from "./openlist-rapid-fallback.js";
 export * from "./subtitle-verifier.js";
 export * from "./subtitle-acquisition.js";
+export * from "./subtitle-sweep.js";
 export * from "./pan115-cookie-client.js";
 export * from "./quark-cookie-client.js";
 export * from "./quark-qrcode-login.js";
