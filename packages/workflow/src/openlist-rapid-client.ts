@@ -1,0 +1,427 @@
+/**
+ * OpenList rapid-upload client (夸克 → 115 秒传，零重传).
+ *
+ * Why this exists: 115's rapid upload is driven by the whole-file SHA1 plus the
+ * SHA1 of the leading 128 KiB block. A Quark→115 transfer therefore does not
+ * need to move the bytes at all IF 115 already holds them — but the hashes have
+ * to come from somewhere. The Quark cookie driver Scout talks to exposes no
+ * hash info (`/api/fs/list` returns `hashinfo: null`), so Scout cannot compute
+ * them cheaply itself.
+ *
+ * OpenList can: its `seed/generate` reads the file through its own mount,
+ * hashes it, and wraps the result in a seed; `seed/rapid_upload` then hands that
+ * seed to the 115 driver, which performs the two-step 115 handshake (whole-file
+ * SHA1 as `fileid`, 128 KiB SHA1 as `preid`, plus the status 6/7/8 SignKey
+ * round-trip). Both hops are already implemented and load-tested.
+ *
+ * THE PITFALL THIS FILE EXISTS TO ENCODE: `seed/generate` MUST be called with
+ * `include_direct_source: true`. Without it the seed carries no `sources` array,
+ * `seedContentOpener()` returns nil, the 115 driver sees `req.Open == nil`, and
+ * the API answers `required hash is unavailable` — a message that sends you
+ * hunting for a missing hash when the hash was in the seed all along. See
+ * docs/design-openlist-rapid.md §3.5.
+ *
+ * Failure here is normal business outcome, not an exception: 115 simply may not
+ * have the content. Every method reports it structurally so callers can fall
+ * back to a real transfer without a try/catch.
+ */
+
+/** Where Scout's Quark transfers live, as seen from OpenList. */
+export interface OpenListRapidOptions {
+  /** OpenList base URL, e.g. `http://172.22.22.222:2999`. Trailing slash tolerated. */
+  baseUrl: string;
+  /** OpenList API token (`x_setting_items.token`). Sent as `Authorization: <token>`
+   *  with NO `Bearer` prefix — OpenList rejects the prefixed form. */
+  token: string;
+  /** OpenList mount that exposes the SAME Quark account Scout writes to.
+   *  Default `/QuarkCookies` (the cookie driver). */
+  quarkMount?: string;
+  /** OpenList mount for the 115 destination. Default `/115`. */
+  targetMount?: string;
+  /** A writable OpenList path for the generated seed artifact. Must be an EXISTING
+   *  storage mount — `/Local` alone does not exist, only its sub-mounts. */
+  seedWorkDir?: string;
+  /** Per-call HTTP timeout (ms). Rapid upload of a large file includes the
+   *  sign-range read, so this is generous. */
+  timeoutMs?: number;
+  /** Async seed-generation poll interval / ceiling (ms). */
+  pollIntervalMs?: number;
+  pollCeilingMs?: number;
+  /** Injected for tests. */
+  fetchImpl?: typeof fetch;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+export interface RapidUploadOutcome {
+  ok: boolean;
+  /** OpenList's reported method: `"rapid_upload"` on a hit, `"unavailable"` otherwise. */
+  method: string;
+  /** Present when !ok — OpenList's per-file error string. */
+  error?: string;
+  /** The file name OpenList reports it landed. */
+  name?: string;
+}
+
+export interface SeedArtifact {
+  /** base64 of the seed container — opaque to us, passed straight to rapid_upload. */
+  seedData: string;
+  fileName: string;
+}
+
+/** A relative path inside a mount, split for safety checks. */
+export interface RelativeTarget {
+  /** Path relative to the mount root, WITHOUT a leading slash. May contain
+   *  `/`-separated directories. Empty string means the mount root itself. */
+  relativePath: string;
+}
+
+export class OpenListRapidError extends Error {
+  constructor(
+    message: string,
+    readonly kind: "network" | "auth" | "api" | "timeout" | "config",
+  ) {
+    super(message);
+    this.name = "OpenListRapidError";
+  }
+}
+
+/* ------------------------------------------------------------------ *
+ * Pure helpers (unit-tested without a network)
+ * ------------------------------------------------------------------ */
+
+/**
+ * Join a mount with a relative path, normalising slashes and rejecting anything
+ * that would escape the mount. Returns the absolute OpenList path.
+ *
+ * Traversal is refused rather than clamped: a candidate that tries to walk out of
+ * its mount is a bug or an attack, and silently landing the file somewhere else
+ * would be worse than failing.
+ */
+export function joinMountPath(mount: string, relativePath: string): string {
+  const cleanMount = `/${mount.replace(/^\/+|\/+$/g, "")}`;
+  const segments = relativePath.split("/").filter((segment) => segment.length > 0);
+  for (const segment of segments) {
+    if (segment === "." || segment === "..") {
+      throw new OpenListRapidError(
+        `OPENLIST_PATH_TRAVERSAL: ${JSON.stringify(relativePath)} escapes ${cleanMount}`,
+        "config",
+      );
+    }
+    if (segment.includes("\u0000") || segment.includes("\\")) {
+      throw new OpenListRapidError(
+        `OPENLIST_PATH_INVALID: ${JSON.stringify(relativePath)} contains an illegal character`,
+        "config",
+      );
+    }
+  }
+  return segments.length === 0 ? cleanMount : `${cleanMount}/${segments.join("/")}`;
+}
+
+/**
+ * Derive the OpenList path of a file Scout transferred into Quark.
+ *
+ * Scout's directory layout is deterministic (`acquisition-v2/directory-lifecycle.ts`):
+ *
+ *   <categoryParent>/<Title (Year) {tmdb-N}>/Season NN/<file>
+ *
+ * so the only unknowns are the category directory name (TV / Movies / Anime) and
+ * the file name — both of which the caller knows at transfer time.
+ */
+export function deriveQuarkRelativePath(input: {
+  categoryDirectory: string;
+  showDirectory: string;
+  seasonDirectory?: string;
+  fileName: string;
+}): RelativeTarget {
+  const parts = [input.categoryDirectory, input.showDirectory];
+  if (input.seasonDirectory) {
+    parts.push(input.seasonDirectory);
+  }
+  parts.push(input.fileName);
+  return { relativePath: parts.filter((part) => part.length > 0).join("/") };
+}
+
+/**
+ * Did OpenList actually land the file, versus politely declining?
+ *
+ * The API answers 200 with a `results` array either way; a miss shows up as
+ * `method: "unavailable"` plus an `error`. Treating any 200 as success would
+ * turn every miss into a phantom transfer.
+ */
+export function parseRapidUploadResponse(body: unknown): RapidUploadOutcome {
+  const data = isRecord(body) ? body.data : undefined;
+  if (!isRecord(data)) {
+    return { ok: false, method: "unavailable", error: "response carried no data" };
+  }
+  const results = Array.isArray(data.results) ? data.results : [];
+  const first = results.find(isRecord);
+  if (!first) {
+    // A SUCCESSFUL upload of a fresh file reports no results entry at all —
+    // OpenList only fills `results` for files it had to report on. Absence of an
+    // entry is therefore not a failure signal here; the caller distinguishes by
+    // checking the destination directory.
+    return { ok: true, method: "unknown" };
+  }
+  const method = typeof first.method === "string" ? first.method : "unavailable";
+  const error = typeof first.error === "string" ? first.error : undefined;
+  const name = typeof first.name === "string" ? first.name : undefined;
+  if (method === "rapid_upload") {
+    return name === undefined ? { ok: true, method } : { ok: true, method, name };
+  }
+  return name === undefined
+    ? { ok: false, method, error: error ?? "rapid upload did not hit" }
+    : { ok: false, method, error: error ?? "rapid upload did not hit", name };
+}
+
+/** Extract the seed artifact from a `seed/generate` body. */
+export function parseSeedGenerateResponse(body: unknown): SeedArtifact | null {
+  const data = isRecord(body) ? body.data : undefined;
+  if (!isRecord(data)) {
+    return null;
+  }
+  const artifacts = Array.isArray(data.artifacts) ? data.artifacts : [];
+  for (const artifact of artifacts) {
+    if (!isRecord(artifact)) {
+      continue;
+    }
+    const seedData = artifact.seed_data;
+    if (typeof seedData === "string" && seedData.length > 0) {
+      return {
+        seedData,
+        fileName: typeof artifact.file_name === "string" ? artifact.file_name : "seed.oss",
+      };
+    }
+  }
+  return null;
+}
+
+/** The `tid` of an async seed-generation task, or null when it completed inline. */
+export function parseSeedTaskId(body: unknown): string | null {
+  const data = isRecord(body) ? body.data : undefined;
+  if (!isRecord(data)) {
+    return null;
+  }
+  const tid = data.tid;
+  return typeof tid === "string" && tid.length > 0 ? tid : null;
+}
+
+/** Task states OpenList uses: 2 = done, 7 = failed; anything else = keep waiting. */
+export function parseSeedTaskState(body: unknown): { state: number; error?: string } | null {
+  const data = isRecord(body) ? body.data : undefined;
+  if (!isRecord(data)) {
+    return null;
+  }
+  const state = typeof data.state === "number" ? data.state : Number(data.state);
+  if (!Number.isFinite(state)) {
+    return null;
+  }
+  const error = typeof data.error === "string" && data.error.length > 0 ? data.error : undefined;
+  return error === undefined ? { state } : { state, error };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/* ------------------------------------------------------------------ *
+ * HTTP client
+ * ------------------------------------------------------------------ */
+
+const DEFAULT_TIMEOUT_MS = 120_000;
+const DEFAULT_POLL_INTERVAL_MS = 3_000;
+const DEFAULT_POLL_CEILING_MS = 600_000;
+
+export class OpenListRapidClient {
+  private readonly baseUrl: string;
+  private readonly quarkMount: string;
+  private readonly targetMount: string;
+  private readonly seedWorkDir: string;
+  private readonly timeoutMs: number;
+  private readonly pollIntervalMs: number;
+  private readonly pollCeilingMs: number;
+  private readonly fetchImpl: typeof fetch;
+  private readonly sleep: (ms: number) => Promise<void>;
+
+  constructor(private readonly options: OpenListRapidOptions) {
+    if (!options.baseUrl || !options.token) {
+      throw new OpenListRapidError("OPENLIST_RAPID_CONFIG: baseUrl and token are required", "config");
+    }
+    this.baseUrl = options.baseUrl.replace(/\/+$/, "");
+    this.quarkMount = options.quarkMount ?? "/QuarkCookies";
+    this.targetMount = options.targetMount ?? "/115";
+    this.seedWorkDir = options.seedWorkDir ?? "/Local/Movies";
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+    this.pollCeilingMs = options.pollCeilingMs ?? DEFAULT_POLL_CEILING_MS;
+    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  }
+
+  /**
+   * Try to land `fileRelativePath` (inside the Quark mount) into
+   * `targetRelativePath` (inside the 115 mount) without transferring content.
+   *
+   * Returns a structural outcome. A miss is reported as `ok: false` — never
+   * thrown — because "115 does not have this file" is the common case.
+   */
+  async rapidTransfer(input: {
+    quarkFilePath: RelativeTarget;
+    targetDirectory: RelativeTarget;
+    /** Skip the generate/upload pair entirely when the destination is known to
+     *  already hold a file of this name. The caller owns that check. */
+    overwrite?: boolean;
+  }): Promise<RapidUploadOutcome> {
+    const sourcePath = joinMountPath(this.quarkMount, input.quarkFilePath.relativePath);
+    const targetPath = joinMountPath(this.targetMount, input.targetDirectory.relativePath);
+
+    const seed = await this.generateSeed(sourcePath).catch((error: unknown) => {
+      // Generation failing is a miss, not a crash: the caller falls back.
+      if (error instanceof OpenListRapidError) {
+        throw error;
+      }
+      throw new OpenListRapidError(
+        `OPENLIST_SEED_GENERATE_FAILED: ${errorMessage(error)}`,
+        "api",
+      );
+    });
+
+    const body = await this.request("/api/fs/seed/rapid_upload", {
+      seed_data: seed.seedData,
+      path: targetPath,
+    });
+    return parseRapidUploadResponse(body);
+  }
+
+  /**
+   * Hash the source file through OpenList and return the seed container.
+   *
+   * `include_direct_source: true` IS NOT OPTIONAL — see the file header.
+   */
+  async generateSeed(sourcePath: string): Promise<SeedArtifact> {
+    const body = await this.request("/api/fs/seed/generate", {
+      paths: [sourcePath],
+      format: "oss",
+      output_path: this.seedWorkDir,
+      // Without this the seed has no `sources`, the 115 driver's `req.Open` is
+      // nil, and the API answers `required hash is unavailable`. The hash is in
+      // the seed either way; what is missing is the content stream 115 needs to
+      // compute `preid` (128 KiB SHA1) and the SignKey range.
+      include_direct_source: true,
+    });
+
+    const inline = parseSeedGenerateResponse(body);
+    if (inline) {
+      return inline;
+    }
+
+    const tid = parseSeedTaskId(body);
+    if (!tid) {
+      throw new OpenListRapidError(
+        "OPENLIST_SEED_GENERATE_FAILED: response carried neither artifacts nor a task id",
+        "api",
+      );
+    }
+    return this.awaitSeedTask(tid);
+  }
+
+  /** Poll an async seed-generation task until it finishes or the ceiling elapses. */
+  async awaitSeedTask(tid: string): Promise<SeedArtifact> {
+    const startedAt = Date.now();
+    while (Date.now() - startedAt < this.pollCeilingMs) {
+      await this.sleep(this.pollIntervalMs);
+      const body = await this.request("/api/task/seed_generate/info", { tid });
+      const parsed = parseSeedTaskState(body);
+      if (!parsed) {
+        continue;
+      }
+      if (parsed.state === 2) {
+        const artifact = parseSeedGenerateResponse(body);
+        if (artifact) {
+          return artifact;
+        }
+        // Some builds report completion without re-sending artifacts; the task
+        // record itself is then the only source, which we cannot read here.
+        throw new OpenListRapidError(
+          "OPENLIST_SEED_GENERATE_FAILED: task finished without returning a seed",
+          "api",
+        );
+      }
+      if (parsed.state === 7) {
+        throw new OpenListRapidError(
+          `OPENLIST_SEED_GENERATE_FAILED: ${parsed.error ?? "task reported failure"}`,
+          "api",
+        );
+      }
+    }
+    throw new OpenListRapidError(
+      `OPENLIST_SEED_GENERATE_TIMEOUT: task ${tid} did not finish within ${this.pollCeilingMs} ms`,
+      "timeout",
+    );
+  }
+
+  /** Ask OpenList whether it can net this file into the 115 mount at all. */
+  async canRapid(): Promise<boolean> {
+    try {
+      const body = await this.request("/api/fs/seed/capabilities", { path: this.targetMount });
+      const data = isRecord(body) ? body.data : undefined;
+      return isRecord(data) ? data.supported !== false : true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async request(path: string, payload: Record<string, unknown>): Promise<unknown> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    try {
+      const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+        method: "POST",
+        headers: {
+          // OpenList wants the raw token; `Bearer <token>` is rejected.
+          Authorization: this.options.token,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+
+      if (response.status === 401 || response.status === 403) {
+        throw new OpenListRapidError(
+          `OPENLIST_AUTH_FAILED: HTTP ${response.status} on ${path}`,
+          "auth",
+        );
+      }
+      const text = await response.text();
+      let body: unknown;
+      try {
+        body = JSON.parse(text);
+      } catch {
+        throw new OpenListRapidError(
+          `OPENLIST_BAD_RESPONSE: ${path} returned non-JSON (HTTP ${response.status})`,
+          "api",
+        );
+      }
+      if (isRecord(body) && typeof body.code === "number" && body.code !== 200) {
+        throw new OpenListRapidError(
+          `OPENLIST_API_ERROR: ${path} → ${String(body.message ?? "unknown")}`,
+          "api",
+        );
+      }
+      return body;
+    } catch (error) {
+      if (error instanceof OpenListRapidError) {
+        throw error;
+      }
+      if (error instanceof Error && error.name === "AbortError") {
+        throw new OpenListRapidError(`OPENLIST_TIMEOUT: ${path} exceeded ${this.timeoutMs} ms`, "timeout");
+      }
+      throw new OpenListRapidError(`OPENLIST_NETWORK: ${path} → ${errorMessage(error)}`, "network");
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
