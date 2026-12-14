@@ -34,6 +34,12 @@ export const RAPID_ENV_KEYS = {
   seedWorkDir: "OPENLIST_SEED_WORK_DIR",
 } as const;
 
+/** Default seed landing dir. OpenList has NO bare `/Local` mount — only its
+ *  sub-mounts exist (`/Local/Movies`, `/Local/TV`, ...). A path under a missing
+ *  mount fails the async seed task with `storage not found`, so the default must
+ *  point at a real one. Override with OPENLIST_SEED_WORK_DIR. */
+export const DEFAULT_SEED_WORK_DIR = "/Local/TV";
+
 export interface RapidWiringDeps {
   /** List the 115 destination directory so a hit can be resolved to file ids.
    *  Injected because listing is the caller's executor, not OpenList. */
@@ -122,7 +128,7 @@ export function createRapidFallbackFromEnv(
   const token = read(env, RAPID_ENV_KEYS.token);
   const quarkMount = read(env, RAPID_ENV_KEYS.quarkMount) || "/QuarkCookies";
   const targetMount = read(env, RAPID_ENV_KEYS.targetMount) || "/115";
-  const seedWorkDir = read(env, RAPID_ENV_KEYS.seedWorkDir) || "/Local/ScoutSeeds";
+  const seedWorkDir = read(env, RAPID_ENV_KEYS.seedWorkDir) || DEFAULT_SEED_WORK_DIR;
   if (token.length === 0) {
     return null;
   }
@@ -200,7 +206,7 @@ export function createRapidBridgeFromEnv(
   const baseUrl = read(env, RAPID_ENV_KEYS.baseUrl) || "http://127.0.0.1:2999";
   const quarkMount = read(env, RAPID_ENV_KEYS.quarkMount) || "/QuarkCookies";
   const targetMount = read(env, RAPID_ENV_KEYS.targetMount) || "/115";
-  const seedWorkDir = read(env, RAPID_ENV_KEYS.seedWorkDir) || "/Local/ScoutSeeds";
+  const seedWorkDir = read(env, RAPID_ENV_KEYS.seedWorkDir) || DEFAULT_SEED_WORK_DIR;
 
   const client = new OpenListRapidClient({ baseUrl, token, seedWorkDir, quarkMount, targetMount });
   const quarkDrive = view.quark;

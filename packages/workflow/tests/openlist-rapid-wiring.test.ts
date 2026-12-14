@@ -5,6 +5,7 @@ import {
   resolveRapidFacts,
   QUARK_PATH_PAYLOAD_KEY,
   RAPID_ENV_KEYS,
+  DEFAULT_SEED_WORK_DIR,
 } from "../src/openlist-rapid-wiring.js";
 
 function candidate(payload: Record<string, unknown> = {}): ResourceCandidate {
@@ -106,5 +107,14 @@ describe("createRapidFallbackFromEnv", () => {
       { listLanded },
     );
     expect(fallback).not.toBeNull();
+  });
+
+  // Regression: OpenList has no bare `/Local` mount, only sub-mounts. A default
+  // pointing at `/Local/ScoutSeeds` fails the async seed task with
+  // "storage not found" (observed on the real NAS on 2026-12-15).
+  it("defaults the seed dir to an EXISTING OpenList sub-mount", () => {
+    expect(DEFAULT_SEED_WORK_DIR).toBe("/Local/TV");
+    expect(DEFAULT_SEED_WORK_DIR.startsWith("/Local/")).toBe(true);
+    expect(DEFAULT_SEED_WORK_DIR).not.toBe("/Local");
   });
 });
