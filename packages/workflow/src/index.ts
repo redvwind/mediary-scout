@@ -36,6 +36,8 @@ export * from "./subtitle-provider.js";
 export * from "./local-subtitles.js";
 export * from "./local-image-cache.js";
 export * from "./storage-115-executor.js";
+export * from "./openlist-rapid-client.js";
+export * from "./openlist-rapid-fallback.js";
 export * from "./pan115-cookie-client.js";
 export * from "./quark-cookie-client.js";
 export * from "./quark-qrcode-login.js";

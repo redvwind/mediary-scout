@@ -17,6 +17,29 @@ import type { DriveDownloadLink, StorageExecutor, UnparsedVideoFile } from "./po
  */
 const MAX_RECURSIVE_COLLECT_DEPTH = 6;
 
+/**
+ * The OpenList rapid-upload fallback, as the 115 executor sees it.
+ *
+ * Deliberately narrow: the executor knows nothing about OpenList, mounts or
+ * seeds. It asks `tryRapid` for one candidate and gets back either a landed
+ * result it can treat like any other transfer, or null to fall through.
+ *
+ * Implementations must NEVER throw for a miss — "115 does not have this file"
+ * is the ordinary case, and a throw would abort a workflow that should simply
+ * use the next transfer route.
+ */
+export interface RapidFallbackPort {
+  /** True when this candidate is a candidate for rapid landing at all. */
+  canHandle(candidate: ResourceCandidate): boolean;
+  /** Attempt the hash-only landing into `directoryId`.
+   *  `null` = no hit (or an internal failure worth falling through on). */
+  tryRapid(input: {
+    workflowRunId: string;
+    directoryId: string;
+    candidate: ResourceCandidate;
+  }): Promise<{ materializedFileIds: string[]; providerMessage: string } | null>;
+}
+
 const DEFAULT_VIDEO_EXTENSIONS = [
   ".mp4",
   ".mkv",
@@ -145,6 +168,10 @@ export interface Storage115ExecutorOptions {
   offlineMaterializeAttempts?: number;
   /** Delay between offline-task materialization checks (ms). */
   offlineMaterializePollMs?: number;
+  /** Optional OpenList rapid-upload fallback (夸克 → 115 秒传). Absent = feature off.
+   *  When present, transfer() tries a hash-only landing FIRST: it costs no 115
+   *  transfer quota, and a miss falls through to the normal share/offline path. */
+  rapidFallback?: RapidFallbackPort;
   /** Injectable sleep (tests pass a fast/no-op). */
   sleep?: (ms: number) => Promise<void>;
 }
@@ -441,6 +468,7 @@ export class Storage115Executor implements StorageExecutor {
   private readonly apiGuard: Pan115ApiGuard;
   private readonly offlineMaterializeAttempts: number;
   private readonly offlineMaterializePollMs: number;
+  private readonly rapidFallback: RapidFallbackPort | null;
   private readonly sleep: (ms: number) => Promise<void>;
   private nextTransferNumber = 1;
 
@@ -462,6 +490,7 @@ export class Storage115Executor implements StorageExecutor {
     // span, 115 has no cached copy and the caller switches candidates.
     this.offlineMaterializeAttempts = options.offlineMaterializeAttempts ?? 4;
     this.offlineMaterializePollMs = options.offlineMaterializePollMs ?? 2000;
+    this.rapidFallback = options.rapidFallback ?? null;
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   }
 
@@ -550,6 +579,46 @@ export class Storage115Executor implements StorageExecutor {
     directoryId: string;
     candidate: ResourceCandidate;
   }): Promise<TransferAttempt> {
+    // Rapid-upload branch goes FIRST, ahead of the transfer budget.
+    //
+    // Two reasons, both load-bearing:
+    //  1. A hash-only landing costs no 115 transfer quota — receiveShare /
+    //     addOfflineTask do, so spending budget on a call we may not need
+    //     wastes the scarcest resource in the run.
+    //  2. A miss is the COMMON case (115 often just does not have the file), so
+    //     this must fall through silently rather than consume the attempt.
+    //
+    // It still must not escape the write scope: a rapid landing writes into a
+    // 115 directory exactly like a receive does, so the same scope check runs.
+    if (this.rapidFallback && this.rapidFallback.canHandle(input.candidate)) {
+      const safeRapidDirectoryId = await this.assertWithinWriteScope(input.directoryId, "rapid transfer");
+      let rapid: { materializedFileIds: string[]; providerMessage: string } | null = null;
+      try {
+        rapid = await this.rapidFallback.tryRapid({
+          workflowRunId: input.workflowRunId,
+          directoryId: safeRapidDirectoryId,
+          candidate: input.candidate,
+        });
+      } catch {
+        // Any rapid-path failure is a fall-through, never a failed transfer:
+        // the share/offline route below is authoritative.
+        rapid = null;
+      }
+      if (rapid && rapid.materializedFileIds.length > 0) {
+        return {
+          id: `${input.workflowRunId}:${input.candidate.id}:rapid`,
+          workflowRunId: input.workflowRunId,
+          candidateId: input.candidate.id,
+          status: "succeeded",
+          providerMessage: rapid.providerMessage,
+          materializedFileIds: rapid.materializedFileIds,
+        };
+      }
+      // No hit → fall through. Deliberately silent: the normal path reports the
+      // real outcome, and labelling every miss as a warning would poison the
+      // dead-link recorder with candidates that are perfectly alive.
+    }
+
     // Fail fast ON the transfer line: the write-scope check and the before-snapshot
     // below are preparatory calls whose only purpose is the ingest call the guard is
     // about to refuse anyway — spending them burns 2–5 of the calls the reserve is
