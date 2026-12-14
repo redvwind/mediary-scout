@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   episodeCodeFromName,
+  episodeCodesAgree,
   matchAnyTitle,
   parseSrtCues,
   seasonNumberFromName,
@@ -184,7 +185,7 @@ describe("name helpers", () => {
   it("extracts S01E02 in several spellings", () => {
     expect(episodeCodeFromName("Show.S01E02.zh.srt")).toBe("S01E02");
     expect(episodeCodeFromName("Show s1e2.srt")).toBe("S01E02");
-    expect(episodeCodeFromName("某剧 第07集.srt")).toBe("S01E07");
+    expect(episodeCodeFromName("某剧 第07集.srt")).toBe("S??E07");
     expect(episodeCodeFromName("no code here.srt")).toBeNull();
   });
 
@@ -204,5 +205,60 @@ describe("name helpers", () => {
     expect(matchAnyTitle("PULP FICTION 1994.srt", ["Pulp Fiction"])).toBe("match");
     expect(matchAnyTitle("低俗小说.1994.srt", ["低俗小说"])).toBe("match");
     expect(matchAnyTitle("unrelated.srt", ["低俗小说"])).toBe("none");
+  });
+});
+
+describe("episodeCodesAgree", () => {
+  it("treats a wildcard season as compatible with any season", () => {
+    expect(episodeCodesAgree("S??E01", "S03E01")).toBe(true);
+    expect(episodeCodesAgree("S03E01", "S??E01")).toBe(true);
+  });
+
+  it("still rejects a different episode", () => {
+    expect(episodeCodesAgree("S??E01", "S03E05")).toBe(false);
+    expect(episodeCodesAgree("S01E02", "S01E03")).toBe(false);
+  });
+
+  it("rejects a different season when both are known", () => {
+    expect(episodeCodesAgree("S01E02", "S03E02")).toBe(false);
+  });
+
+  it("is reflexive on identical codes", () => {
+    expect(episodeCodesAgree("S01E02", "S01E02")).toBe(true);
+  });
+});
+
+describe("Chinese-named captions (第N集) — real-world regression", () => {
+  // Regression: 「万物生灵 第1集.srt」 belongs to S03E01, but encoding 第1集 as
+  // S01E01 rejected it. A Chinese caption names the episode and no season, so the
+  // season half must be a wildcard, not an assertion of season 1.
+  it("accepts a 第N集 caption against season 3, episode 1", () => {
+    const cues = [];
+    for (let i = 0; i < 60; i += 1) {
+      const s = 10 + i * 40;
+      cues.push({
+        start: `00:${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")},000`,
+        end: `00:${String(Math.floor((s + 5) / 60)).padStart(2, "0")}:${String((s + 5) % 60).padStart(2, "0")},000`,
+        text: `这是第 ${i + 1} 条测试字幕，内容足够长以免被判为占位。`,
+      });
+    }
+    const doc = parseSrtCues(srt(cues));
+    const result = verifySubtitleAgainstTarget({
+      document: doc,
+      target: { titles: ["万物生灵"], year: 2020, mediaType: "tv", episodeCode: "S03E01", seasonNumber: 3 },
+      fileName: "万物生灵 第1集.srt",
+    });
+    expect(result.findings.map((f) => f.code)).not.toContain("SUBTITLE_EPISODE_MISMATCH");
+    expect(result.verdict).toBe("accept");
+  });
+
+  it("still rejects a 第N集 caption for the wrong episode number", () => {
+    const doc = parseSrtCues(goodSrt());
+    const result = verifySubtitleAgainstTarget({
+      document: doc,
+      target: { titles: ["万物生灵"], year: 2020, mediaType: "tv", episodeCode: "S03E05", seasonNumber: 3 },
+      fileName: "万物生灵 第1集.srt",
+    });
+    expect(result.findings.map((f) => f.code)).toContain("SUBTITLE_EPISODE_MISMATCH");
   });
 });

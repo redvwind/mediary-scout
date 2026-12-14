@@ -162,7 +162,7 @@ export function verifySubtitleAgainstTarget(input: SubtitleVerificationInput): S
       });
     } else {
       const fileEpisode = episodeCodeFromName(input.fileName);
-      if (fileEpisode && fileEpisode !== target.episodeCode) {
+      if (fileEpisode && !episodeCodesAgree(fileEpisode, target.episodeCode)) {
         findings.push({
           code: "SUBTITLE_EPISODE_MISMATCH",
           detail: `字幕文件名指示 ${fileEpisode}，但目标是 ${target.episodeCode}。`,
@@ -333,15 +333,39 @@ function isCjk(char: string): boolean {
   );
 }
 
+
+/**
+ * Do two episode codes describe the same episode?
+ *
+ * `S??E05` means "episode 5, season unknown" — a Chinese-named caption («第5集»)
+ * carries no season, so the season half is a wildcard rather than a claim.
+ */
+export function episodeCodesAgree(a: string, b: string): boolean {
+  if (a === b) return true;
+  const parse = (code: string) => {
+    const m = /^S(\d{2}|\?\?)E(\d{2,})$/.exec(code);
+    return m ? { season: m[1]!, episode: m[2]! } : null;
+  };
+  const left = parse(a);
+  const right = parse(b);
+  if (!left || !right) return false;
+  if (left.episode !== right.episode) return false;
+  return left.season === "??" || right.season === "??" || left.season === right.season;
+}
+
 /** `S01E02` / `s1e2` / `第02集` / ` - 02 ` → canonical `S01E02`. */
 export function episodeCodeFromName(name: string): string | null {
   const sxxEyy = /\bS(\d{1,2})[ ._-]?E(\d{1,3})\b/i.exec(name);
   if (sxxEyy) {
     return `S${sxxEyy[1]!.padStart(2, "0")}E${sxxEyy[2]!.padStart(2, "0")}`;
   }
+  // 「第N集」 names an episode but NO season. Encoding it as S01E0N would make
+  // every Chinese-named caption from season 3+ look like an episode-1-of-season-1
+  // mismatch and get rejected — the check would fire on the file name's silence
+  // rather than on evidence. Return the episode with a wildcard season instead.
   const cnEpisode = /第\s*(\d{1,3})\s*集/.exec(name);
   if (cnEpisode) {
-    return `S01E${cnEpisode[1]!.padStart(2, "0")}`;
+    return `S??E${cnEpisode[1]!.padStart(2, "0")}`;
   }
   return null;
 }
