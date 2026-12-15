@@ -18,6 +18,7 @@
 import type { MediaType } from "./domain.js";
 import type { AssrtCandidate, AssrtSubtitleFile } from "./subtitle-provider.js";
 import {
+  episodeCodesAgree,
   episodeCodeFromName,
   parseSrtCues,
   seasonNumberFromName,
@@ -25,9 +26,15 @@ import {
   type SubtitleTargetFacts,
   type SubtitleVerificationResult,
 } from "./subtitle-verifier.js";
+import { isPgsSubtitle, parsePgsStructure, verifyPgsStructure } from "./pgs-verifier.js";
 
-/** Files small enough to fetch for verification without a size guard worry. */
+/** Text subtitles are fetched whole and parsed, so keep this modest. */
 const MAX_VERIFY_BYTES = 4 * 1024 * 1024;
+
+/** `.sup` needs a much bigger ceiling: a real PGS subtitle is BITMAP data, not
+ *  text. Measured on ASSRT id=695078 (万物生灵 S05E02): 24,669,860 bytes for one
+ *  episode. The 4 MiB text ceiling would skip every genuine PGS file. */
+const MAX_VERIFY_BYTES_PGS = 96 * 1024 * 1024;
 
 export interface SubtitleAcquisitionTarget {
   accountId: string;
@@ -176,7 +183,8 @@ export async function acquireSubtitlesForTarget(
     let verification: SubtitleVerificationResult;
     try {
       const bytes = await ports.fetchBytes(probe.url);
-      if (bytes.byteLength > MAX_VERIFY_BYTES) {
+      const sizeCeiling = isPgsSubtitle(probe.filename) ? MAX_VERIFY_BYTES_PGS : MAX_VERIFY_BYTES;
+      if (bytes.byteLength > sizeCeiling) {
         considered.push({
           candidateId: candidate.id,
           title: candidate.title,
@@ -186,12 +194,20 @@ export async function acquireSubtitlesForTarget(
         });
         continue;
       }
-      const document = parseSrtCues(decodeSubtitleText(bytes));
-      verification = verifySubtitleAgainstTarget({
-        document,
-        target: input.target,
-        fileName: probe.filename,
-      });
+      // A PGS stream is bitmaps, not text: every text rule (cue count, CJK
+      // ratio, timeline) is inapplicable. Verify its STRUCTURE instead and keep
+      // the identity checks on the file name (below), so 「宁缺毋错」 still holds.
+      if (isPgsSubtitle(probe.filename)) {
+        const pgs = verifyPgsStructure(parsePgsStructure(bytes));
+        verification = { verdict: pgs.verdict, findings: pgs.findings };
+      } else {
+        const document = parseSrtCues(decodeSubtitleText(bytes));
+        verification = verifySubtitleAgainstTarget({
+          document,
+          target: input.target,
+          fileName: probe.filename,
+        });
+      }
     } catch {
       considered.push({
         candidateId: candidate.id,
@@ -214,9 +230,11 @@ export async function acquireSubtitlesForTarget(
     if (verification.verdict === "reject") {
       continue;
     }
+    // Identity gate runs for EVERY format, PGS included: a `.sup` whose name
+    // says a different episode must not land just because its bytes look fine.
     if (options.requireEpisodeMarker && input.targetEpisodeCode) {
       const marker = episodeCodeFromName(probe.filename);
-      if (marker !== input.targetEpisodeCode) {
+      if (!marker || !episodeCodesAgree(marker, input.targetEpisodeCode)) {
         continue;
       }
     }
@@ -304,8 +322,18 @@ function dedupeById(candidates: readonly AssrtCandidate[]): AssrtCandidate[] {
 }
 
 function pickProbeFile(files: readonly AssrtSubtitleFile[]): AssrtSubtitleFile | null {
+  // Text formats first: they carry the richest evidence (cue count, CJK ratio,
+  // timeline), so a pack offering both is judged on the text one.
   for (const file of files) {
     if (/\.(srt|ass|ssa|vtt)$/i.test(file.filename)) {
+      return file;
+    }
+  }
+  // Then PGS: verified structurally (see pgs-verifier.ts). Without this branch a
+  // `.sup`-only pack — common on high-quality WEB-DL releases — was rejected
+  // wholesale as SUBTITLE_PROBE_UNSUPPORTED.
+  for (const file of files) {
+    if (/\.sup$/i.test(file.filename)) {
       return file;
     }
   }
