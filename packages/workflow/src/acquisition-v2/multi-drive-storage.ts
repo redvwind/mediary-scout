@@ -765,14 +765,14 @@ export class MultiDriveStorageV2 implements StorageV2 {
 
     // Files are in the source season dir now; one listing maps ids → names.
     const sourceSeasonDir = this.seasonDirIdFor(input.landedStorageId, input.seasonNumber);
-    console.info(`[mirror] sourceSeasonDir=${sourceSeasonDir}`);
+    console.error(`[mirror] sourceSeasonDir=${sourceSeasonDir}`);
     if (!sourceSeasonDir) return;
     let names = new Map<string, string>();
     try {
       const source = this.states.get(input.landedStorageId)!;
       const videos = await source.drive.storage.listVideoFiles(sourceSeasonDir);
       names = new Map(videos.map((v) => [v.id, v.name]));
-      console.info(`[mirror] source videos=${videos.length} names=${[...names.values()].slice(0, 3).join(",")}`);
+      console.error(`[mirror] source videos=${videos.length} names=${[...names.values()].slice(0, 3).join(",")}`);
     } catch (e) {
       console.error(`[mirror] source listing failed: ${String(e).slice(0, 200)}`);
       return;
@@ -790,7 +790,7 @@ export class MultiDriveStorageV2 implements StorageV2 {
     } catch {
       targetSeasonDir = null;
     }
-    console.info(`[mirror] targetSeasonDir=${targetSeasonDir}`);
+    console.error(`[mirror] targetSeasonDir=${targetSeasonDir}`);
     if (!targetSeasonDir) return;
     primary.seasonDirectoryIds.set(input.seasonNumber, targetSeasonDir);
     this.dirToDrive.set(this.scopedId(primary.drive.storageId, targetSeasonDir), {
@@ -809,7 +809,7 @@ export class MultiDriveStorageV2 implements StorageV2 {
           targetStorageId: primary.drive.storageId,
           fileName,
         });
-        console.info(`[mirror] landed ${fileName} -> ${JSON.stringify(out)}`);
+        console.error(`[mirror] landed ${fileName} -> ${JSON.stringify(out)}`);
       } catch (e) {
         console.error(`[mirror] failed ${fileName}: ${String(e).slice(0, 200)}`);
         // best-effort: a miss leaves the (valid) source copy in place
