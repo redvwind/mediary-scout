@@ -427,3 +427,118 @@ describe("MultiDriveStorageV2 — lazy per-drive staging, brand/storageId routin
     expect(files.every((f) => f.id.startsWith("cs_quark::"))).toBe(true);
   });
 });
+
+describe("MultiDriveStorageV2 — a source drive's files must not pass as the target drive's landings", () => {
+  /**
+   * Regression for the 2026-12-15巴西篇 field failure:
+   * run queued on 115 (primary, empty season dir), Quark (source drive) already had
+   * the same 8 episodes. `listTree(seasonHandle)` unioned every drive, so the agent
+   * saw 8 files "already in the target", marked them obtained and finished — the run
+   * reported "all 8 episodes obtained" while 115 received nothing and no transfer
+   * ever happened.
+   *
+   * Requirement: when the target drive HAS the season dir, only that drive's files
+   * are the target's contents. The issue #359 fallback (primary has NO season dir →
+   * look at other drives) stays reachable via `otherDrivesHaveSeason`.
+   */
+  it("lists only the primary drive when the primary already has the season dir", async () => {
+    const simTarget = new Storage115Simulator({ packs: {} });
+    const simSource = new Storage115Simulator({
+      packs: {
+        preseed: {
+          files: [
+            { path: "S02E01.mp4", sizeBytes: 1200 },
+            { path: "S02E02.mp4", sizeBytes: 1200 },
+          ],
+        },
+      },
+    });
+
+    // Target drive: the show + an EMPTY Season 02, exactly like 115 in the field run.
+    const targetShowDir = await simTarget.createDirectory({ name: "巴西篇 (2021) {tmdb-128251}", parentId: "root" });
+    const targetSeasonDir = await simTarget.createDirectory({ name: "Season 02", parentId: targetShowDir });
+
+    // Source drive: the same show/season, already holding the two episodes.
+    const sourceShowDir = await simSource.createDirectory({ name: "巴西篇 (2021) {tmdb-128251}", parentId: "root" });
+    const sourceSeasonDir = await simSource.createDirectory({ name: "Season 02", parentId: sourceShowDir });
+    await simSource.transferCandidate({ candidateId: "preseed", intoDirectoryId: sourceSeasonDir });
+
+    const driveTarget = makeDrive({ storageId: "cs_115", provider: "pan115", label: "115", sim: simTarget });
+    const driveSource = makeDrive({ storageId: "cs_quark", provider: "quark", label: "夸克", sim: simSource });
+    for (const [drive, showDir, seasonDir] of [
+      [driveTarget, targetShowDir, targetSeasonDir],
+      [driveSource, sourceShowDir, sourceSeasonDir],
+    ] as const) {
+      drive.storage.listChildDirectories = async (parentId) => {
+        if (parentId === "root") return [{ id: showDir, name: "巴西篇 (2021) {tmdb-128251}" }];
+        if (parentId === showDir) return [{ id: seasonDir, name: "Season 02" }];
+        return [];
+      };
+    }
+
+    const coordinator = new MultiDriveStorageV2({
+      drives: [driveTarget, driveSource],
+      primaryStorageId: "cs_115",
+      target: {
+        kind: "tv",
+        categoryKey: "tv",
+        title: "巴西篇",
+        year: 2021,
+        tmdbId: 128251,
+        seasons: [2],
+        workflowRunId: "run_brazil",
+      },
+      buildDriveAdapter: (d) => (d.storageId === "cs_115" ? simTarget : simSource),
+      resolveCandidate: () => undefined,
+    });
+
+    // inspectTargetDir reads listTargetTree: the target drive's season dir exists but is
+    // EMPTY, so the target holds NO files. The source drive's two episodes must NOT be
+    // reported as the target's contents (they stay visible via listTree, so the run can
+    // still record them as Quark's copies — issue #359).
+    const files = await coordinator.listTargetTree({ directoryId: multiDriveSeasonHandle(2) });
+    expect(files).toEqual([]);
+
+    // The union is still available for attribution.
+    const union = await coordinator.listTree({ directoryId: multiDriveSeasonHandle(2) });
+    expect(union.map((f) => f.path).sort()).toEqual(["S02E01.mp4", "S02E02.mp4"]);
+  });
+
+  it("listTargetTree still reports the target drive's own files", async () => {
+    const simTarget = new Storage115Simulator({
+      packs: { preseed: { files: [{ path: "S02E01.mp4", sizeBytes: 1000 }] } },
+    });
+    const simSource = new Storage115Simulator({ packs: {} });
+
+    const targetShowDir = await simTarget.createDirectory({ name: "巴西篇 (2021) {tmdb-128251}", parentId: "root" });
+    const targetSeasonDir = await simTarget.createDirectory({ name: "Season 02", parentId: targetShowDir });
+    await simTarget.transferCandidate({ candidateId: "preseed", intoDirectoryId: targetSeasonDir });
+
+    const driveTarget = makeDrive({ storageId: "cs_115", provider: "pan115", label: "115", sim: simTarget });
+    const driveSource = makeDrive({ storageId: "cs_quark", provider: "quark", label: "夸克", sim: simSource });
+    driveTarget.storage.listChildDirectories = async (parentId) => {
+      if (parentId === "root") return [{ id: targetShowDir, name: "巴西篇 (2021) {tmdb-128251}" }];
+      if (parentId === targetShowDir) return [{ id: targetSeasonDir, name: "Season 02" }];
+      return [];
+    };
+
+    const coordinator = new MultiDriveStorageV2({
+      drives: [driveTarget, driveSource],
+      primaryStorageId: "cs_115",
+      target: {
+        kind: "tv",
+        categoryKey: "tv",
+        title: "巴西篇",
+        year: 2021,
+        tmdbId: 128251,
+        seasons: [2],
+        workflowRunId: "run_brazil_2",
+      },
+      buildDriveAdapter: (d) => (d.storageId === "cs_115" ? simTarget : simSource),
+      resolveCandidate: () => undefined,
+    });
+
+    const files = await coordinator.listTargetTree({ directoryId: multiDriveSeasonHandle(2) });
+    expect(files.map((f) => f.path)).toEqual(["S02E01.mp4"]);
+  });
+});

@@ -874,6 +874,9 @@ export async function runType3MonitoringV2AndPersist(
   const bridged = await runTvAcquisitionV2({
     title: input.title,
     mode: "type3",
+    // A patrol is read-only: an episode genuinely sitting on another drive must stay
+    // visible so it is recorded as THAT drive's copy, not re-reported as new daily.
+    inspectionScope: "all",
     seasons: [
       {
         seasonNumber: input.season.seasonNumber,
@@ -1294,6 +1297,9 @@ export async function runStagingRecoveryV2AndPersist(
   const bridged = await runTvAcquisitionV2({
     title: input.title,
     mode: "type3",
+    // A patrol is read-only: an episode genuinely sitting on another drive must stay
+    // visible so it is recorded as THAT drive's copy, not re-reported as new daily.
+    inspectionScope: "all",
     seasons: input.seasons.map(({ season }) => ({
       seasonNumber: season.seasonNumber,
       totalEpisodes: season.totalEpisodes,

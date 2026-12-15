@@ -692,6 +692,46 @@ export class MultiDriveStorageV2 implements StorageV2 {
     };
   }
 
+  /** Multi-drive: only what the TARGET (primary) drive holds for a season handle.
+   *  Used by `inspectTargetDir` so a source drive's copies never read as landings. */
+  async listTargetTree(input: { directoryId: string; maxDepth?: number }): Promise<SimTreeFile[]> {
+    const seasonNum = parseMultiDriveSeasonHandle(input.directoryId);
+    if (seasonNum === null || !this.primaryStorageId) {
+      return this.listTree(input);
+    }
+    const primaryState = this.states.get(this.primaryStorageId);
+    if (!primaryState) return [];
+    // Deliberately NOT findExistingSeasonDirReadOnly: that one caches the resolved dir
+    // into seasonDirectoryIds, which would make a later listTree() believe the union is
+    // already assembled and skip the cross-drive discovery. Probing locally keeps this
+    // call side-effect free.
+    const seasonName = `Season ${String(seasonNum).padStart(2, "0")}`;
+    let showDirId = primaryState.showDirectoryId;
+    if (!showDirId) {
+      const found = await findExistingMediaLibraryDirectory({
+        executor: primaryState.drive.storage,
+        parentId: primaryState.drive.parents[this.target.categoryKey],
+        title: this.target.title,
+        year: this.target.year,
+        tmdbId: this.target.tmdbId,
+      });
+      if (!found) return [];
+      showDirId = found;
+    }
+    const children = await primaryState.drive.storage.listChildDirectories(showDirId).catch(() => []);
+    const existingDirId = children.find((c) => c.name === seasonName)?.id;
+    if (!existingDirId) return [];
+    const files = await primaryState.adapter.listTree({
+      directoryId: existingDirId,
+      ...(input.maxDepth === undefined ? {} : { maxDepth: input.maxDepth }),
+    });
+    return files.map((f) => {
+      const scoped = this.scopedId(primaryState.drive.storageId, f.id);
+      this.fileToDrive.set(scoped, primaryState.drive.storageId);
+      return { ...f, id: scoped };
+    });
+  }
+
   async listTree(input: { directoryId: string; maxDepth?: number }): Promise<SimTreeFile[]> {
     if (input.directoryId === MULTI_DRIVE_MOVIE_HANDLE) {
       let activeStates = [...this.states.values()].filter((s) => s.movieDirectoryId !== undefined);
@@ -757,12 +797,21 @@ export class MultiDriveStorageV2 implements StorageV2 {
 
     const seasonNum = parseMultiDriveSeasonHandle(input.directoryId);
     if (seasonNum !== null) {
+      // A source drive's files are NOT the target drive's landings — but they must stay
+      // READABLE, because an episode genuinely sitting on another drive is recorded as
+      // that drive's copy (issue #359 / the 38~4K.mp4 patrols) and would otherwise
+      // re-report as new every day.
+      //
+      // Field failure this guards (巴西篇 S02, 2026-12-15): the run was queued on 115
+      // whose season dir was empty, while Quark (its source) held the same 8 episodes.
+      // `inspectTargetDir` unioned every drive, so the agent saw 8 files "already in the
+      // target", marked them obtained and finished — the run reported "all 8 obtained"
+      // while 115 received nothing and no transfer ever ran.
+      //
+      // The caller therefore gets attribution, not a merged pile: `isTargetDrive` is
+      // false for every file that does not live on the primary (target) drive.
       let statesWithSeason = [...this.states.values()].filter((s) => s.seasonDirectoryIds.has(seasonNum));
       if (statesWithSeason.length === 0) {
-        // Check all connected drives in parallel so episodes already stored on a
-        // secondary drive (e.g. Quark when the run was queued on Tianyi, issue #359)
-        // are visible to `inspectTargetDir` and can be marked obtained without
-        // re-downloading.
         const discovered = await Promise.all(
           this.orderedDrives.map(async (drive) => {
             const state = this.states.get(drive.storageId)!;

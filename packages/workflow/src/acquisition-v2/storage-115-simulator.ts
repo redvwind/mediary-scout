@@ -75,6 +75,14 @@ export interface StorageV2 {
    *  candidates and uses this to reject magnets/unknown links up front. */
   candidateLinkKind(candidateId: string): "share" | "magnet" | "unknown";
   listTree(input: { directoryId: string; maxDepth?: number }): Promise<SimTreeFile[]>;
+  /** Like listTree, but for a MULTI-DRIVE storage: only what the TARGET drive holds.
+   *  A season handle otherwise unions every connected drive, which lets a source drive
+   *  whose share happened to hold the same episodes pass them off as already-landed
+   *  ones — the agent then marks them obtained and finishes without transferring
+   *  anything (巴西篇 S02, 2026-12-15: 115 empty, Quark held the same 8 episodes, run
+   *  reported "all 8 obtained", 115 stayed empty). Single-drive storages omit it; the
+   *  sandbox falls back to listTree. */
+  listTargetTree?(input: { directoryId: string; maxDepth?: number }): Promise<SimTreeFile[]>;
   /** Recursive list of subdirectories under a directory (path relative to it) —
    *  the source of the wrapper-dir handle flatten removes. */
   listSubdirectories(input: { directoryId: string; maxDepth?: number }): Promise<Array<{ id: string; path: string }>>;
