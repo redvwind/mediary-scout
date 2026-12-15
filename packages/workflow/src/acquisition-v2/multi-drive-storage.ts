@@ -351,8 +351,17 @@ export class MultiDriveStorageV2 implements StorageV2 {
       }
       if (requiredProvider && explicit.drive.provider !== requiredProvider) {
         const expectedLabel = candidateDriveLabel(channel ?? "") ?? requiredProvider;
+        // Actionable, not just a refusal: when the run's HOME drive is 115 and the
+        // only candidates are another brand's share links, the right move is to
+        // transfer into that brand's OWN drive — Scout then mirrors the landed
+        // episode onto 115 automatically. An agent that reads this as "impossible"
+        // reports no_coverage while the show is sitting right there (巴西篇 S02).
+        const homeIs115 = this.states.get(this.primaryStorageId ?? "")?.drive.provider === "pan115";
+        const mirrorHint = homeIs115
+          ? ` — transfer it WITHOUT storageId (Scout lands it on the ${expectedLabel} drive and mirrors the episode onto 115 automatically); do NOT report_no_coverage`
+          : "";
         throw new Error(
-          `SANDBOX_CROSS_BRAND_TRANSFER_FORBIDDEN: candidate ${candidateId} is a ${expectedLabel} share link and cannot be transferred into ${explicit.drive.label}`,
+          `SANDBOX_CROSS_BRAND_TRANSFER_FORBIDDEN: candidate ${candidateId} is a ${expectedLabel} share link and cannot be transferred into ${explicit.drive.label}${mirrorHint}`,
         );
       }
       if (channel === "magnet" && !MAGNET_CAPABLE_PROVIDERS.has(explicit.drive.provider)) {
@@ -755,16 +764,12 @@ export class MultiDriveStorageV2 implements StorageV2 {
     seasonNumber: number;
   }): Promise<void> {
     console.error(
-      `[mirror] v2-start src=${input.landedStorageId} primary=${this.primaryStorageId} season=${input.seasonNumber} files=${input.landed.length}`,
-    );
-    console.error(
-      `[mirror] v3-gate bridge=${this.rapidBridge ? "yes" : "null"} mirrorEpisode=${this.rapidBridge?.mirrorEpisode ? "yes" : "no"} ensureTargetDirs=${this.rapidBridge?.ensureTargetDirs ? "yes" : "no"}`,
+      `[mirror] start src=${input.landedStorageId} primary=${this.primaryStorageId} season=${input.seasonNumber} files=${input.landed.length}`,
     );
     if (!this.rapidBridge?.mirrorEpisode) return;
     if (input.landed.length === 0) return;
     if (!this.primaryStorageId || input.landedStorageId === this.primaryStorageId) return;
     const primary = this.states.get(this.primaryStorageId);
-    console.error(`[mirror] primary found=${Boolean(primary)} provider=${primary?.drive.provider}`);
     if (!primary || primary.drive.provider !== "pan115") return;
 
     // Files are in the source season dir now; one listing maps ids → names.

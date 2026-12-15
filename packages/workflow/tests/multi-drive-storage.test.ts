@@ -666,4 +666,38 @@ describe("MultiDriveStorageV2 — a source drive's files must not pass as the ta
     expect(mirrorCalls).toBe(0);
     for (const id of result.materializedFileIds) expect(id.startsWith("cs_quark::")).toBe(true);
   });
+
+  it("refusing a cross-brand transfer on a 115 home drive tells the agent to land on the link's own drive", async () => {
+    // The agent asked to put a Quark link straight into 115 and got a bare refusal,
+    // so it reported no_coverage while the show sat on Quark. The refusal must point
+    // at the working path: omit storageId, Scout mirrors onto 115.
+    const sim115 = new Storage115Simulator({ packs: {} });
+    const simQuark = new Storage115Simulator({ packs: {} });
+    const drive115 = makeDrive({ storageId: "cs_115", provider: "pan115", label: "115", sim: sim115 });
+    const driveQuark = makeDrive({ storageId: "cs_quark", provider: "quark", label: "夸克", sim: simQuark });
+
+    const coordinator = new MultiDriveStorageV2({
+      drives: [drive115, driveQuark],
+      primaryStorageId: "cs_115",
+      target: {
+        kind: "tv",
+        categoryKey: "tv",
+        title: "巴西篇",
+        year: 2021,
+        tmdbId: 128251,
+        seasons: [2],
+        workflowRunId: "run_refusal",
+      },
+      buildDriveAdapter: (d) => (d.storageId === "cs_115" ? sim115 : simQuark),
+      resolveCandidate: () => ({ url: "https://pan.quark.cn/s/abcdef123456" }),
+    });
+
+    await expect(
+      coordinator.transferCandidate({
+        candidateId: "quark_link",
+        intoDirectoryId: MULTI_DRIVE_STAGING_HANDLE,
+        storageId: "cs_115",
+      }),
+    ).rejects.toThrow(/mirrors the episode onto 115 automatically/);
+  });
 });
