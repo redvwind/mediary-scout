@@ -32,6 +32,10 @@ export const RAPID_ENV_KEYS = {
   quarkMount: "OPENLIST_QUARK_MOUNT",
   targetMount: "OPENLIST_TARGET_MOUNT",
   seedWorkDir: "OPENLIST_SEED_WORK_DIR",
+  /** How many mirrored episodes to keep on the Quark drive as a 秒传 cache.
+   *  0 (default) = delete each episode right after it lands on 115; N > 0 = keep
+   *  the N most recent and roll the rest off oldest-first on every mirror. */
+  quarkCacheMaxFiles: "OPENLIST_QUARK_CACHE_MAX_FILES",
 } as const;
 
 /** Default seed landing dir. OpenList has NO bare `/Local` mount — only its
@@ -181,6 +185,13 @@ export interface RapidBridgeDriveView {
    *  be prepared. Omitted ⇒ no auto-create, and the bridge only fires on shows
    *  115 already tracks. */
   ensureTargetSeasonDir?: (seasonNumber: number) => Promise<string | null>;
+  /** Optional: trim the Quark season dir back to `keep` files (oldest-first).
+   *  Supplied by the coordinator so the bridge stays free of executor details.
+   *  Called after a successful mirror when the cache is bounded. */
+  trimSourceSeasonDir?: (input: {
+    seasonNumber: number;
+    keep: number;
+  }) => Promise<{ deleted: number }>;
 }
 
 /** Episode-code matcher: prefers an exact `SxxExx`, falls back to the season-
@@ -221,6 +232,15 @@ export function createRapidBridgeFromEnv(
   const quarkMount = read(env, RAPID_ENV_KEYS.quarkMount) || "/QuarkCookies";
   const targetMount = read(env, RAPID_ENV_KEYS.targetMount) || "/115";
   const seedWorkDir = read(env, RAPID_ENV_KEYS.seedWorkDir) || DEFAULT_SEED_WORK_DIR;
+  // Quark episode cache bound. Default 0 = "115 is the only copy we keep" (delete
+  // each episode the moment it lands on 115); N > 0 keeps the N newest so a re-run
+  // can 秒传 again without re-transferring.
+  const quarkCacheMax = (() => {
+    const raw = read(env, RAPID_ENV_KEYS.quarkCacheMaxFiles).trim();
+    if (raw === "") return 0;
+    const n = Number(raw);
+    return Number.isInteger(n) && n >= 0 ? n : 0;
+  })();
 
   const client = new OpenListRapidClient({ baseUrl, token, seedWorkDir, quarkMount, targetMount });
   const quarkDrive = view.quark;

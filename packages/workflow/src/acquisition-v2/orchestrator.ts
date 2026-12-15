@@ -953,6 +953,12 @@ function createStorageAdapter(
           }
           return null;
         },
+        ...(view.trimSeasonDir && view.quarkStorageId
+          ? {
+              trimSourceSeasonDir: async ({ seasonNumber, keep }: { seasonNumber: number; keep: number }) =>
+                view.trimSeasonDir!({ storageId: view.quarkStorageId!, seasonNumber, keep }),
+            }
+          : {}),
       }),
     });
   }
