@@ -542,11 +542,12 @@ describe("MultiDriveStorageV2 — a source drive's files must not pass as the ta
     expect(files.map((f) => f.path)).toEqual(["S02E01.mp4"]);
   });
 
-  it("mirrors a Quark share-link landing onto 115 when 115 is the home drive (the run that used to deliver nothing to 115)", async () => {
-    // The field failure: a season queued on 115 whose only candidates are Quark
-    // share links. A Quark link can ONLY land on Quark, so the run finished
-    // "successfully" with all 8 episodes on Quark and 115 EMPTY. The bridge must
-    // now carry each landed episode across to 115.
+  it("mirrors a Quark-only season onto 115 once the episodes reach their season dir (the field run that delivered nothing to 115)", async () => {
+    // The field failure: 欲罢不能：巴西篇 S02 queued on 115 whose only candidates are
+    // Quark share links. A Quark link can only land on Quark, so the run finished
+    // "successfully" with all 8 episodes on Quark and NOTHING on 115 — no show dir
+    // was ever created there. The bridge must carry each episode across once it
+    // sits in the Quark season dir (NOT at transfer time: staging has no season path).
     const sim115 = new Storage115Simulator({
       packs: { quark_candidate: { files: [{ path: "S02E01.mp4", sizeBytes: 1500 }] } },
     });
@@ -563,17 +564,10 @@ describe("MultiDriveStorageV2 — a source drive's files must not pass as the ta
       if (parentId === quarkShow) return [{ id: quarkS2, name: "Season 02" }];
       return [];
     };
-    // The sim does not report landed names; the real executors do, and the mirror
-    // relies on them. Wrap the adapter so the test exercises the same shape.
-    const quarkAdapter = Object.assign(Object.create(Object.getPrototypeOf(simQuark)) as typeof simQuark, simQuark);
-    quarkAdapter.transferCandidate = async (input) => {
-      const r = await simQuark.transferCandidate(input);
-      return { ...r, materializedNames: r.materializedFileIds.map((_, i) => `landed${i}`).map(() => "S02E01.mp4") };
-    };
 
     const mirrored: Array<{ seasonNumber: number; fileName: string }> = [];
     const ensureCalls: number[] = [];
-    let mirrorSeasonDir: string | null = null;
+    let target115SeasonDir: string | null = null;
 
     const coordinator = new MultiDriveStorageV2({
       drives: [drive115, driveQuark],
@@ -587,40 +581,41 @@ describe("MultiDriveStorageV2 — a source drive's files must not pass as the ta
         seasons: [2],
         workflowRunId: "run_mirror",
       },
-      buildDriveAdapter: (d) => (d.storageId === "cs_115" ? sim115 : quarkAdapter),
+      buildDriveAdapter: (d) => (d.storageId === "cs_115" ? sim115 : simQuark),
       resolveCandidate: () => ({ url: "https://pan.quark.cn/s/abcdef123456" }),
       rapidBridge: {
         tryLand: async () => false,
         ensureTargetDirs: async ({ seasonNumber }) => {
           ensureCalls.push(seasonNumber);
           const show = await sim115.createDirectory({ name: "巴西篇 (2021) {tmdb-128251}", parentId: "root" });
-          mirrorSeasonDir = await sim115.createDirectory({ name: "Season 02", parentId: show });
-          return mirrorSeasonDir;
+          target115SeasonDir = await sim115.createDirectory({ name: "Season 02", parentId: show });
+          return target115SeasonDir;
         },
         mirrorEpisode: async ({ seasonNumber, fileName }) => {
           mirrored.push({ seasonNumber, fileName });
-          // Land the same episode on 115 (that is what the real bridge does).
-          const seasonId = mirrorSeasonDir ?? (await sim115.createDirectory({
-            name: "巴西篇 (2021) {tmdb-128251}",
-            parentId: "root",
-          }));
-          await sim115.transferCandidate({ candidateId: "quark_candidate", intoDirectoryId: seasonId });
+          await sim115.transferCandidate({ candidateId: "quark_candidate", intoDirectoryId: target115SeasonDir! });
           return { landedNames: [fileName] };
         },
       },
     });
 
-    const result = await coordinator.transferCandidate({
+    // Transfer lands on Quark (its own brand), then the episode moves into Season 02.
+    const attempt = await coordinator.transferCandidate({
       candidateId: "quark_candidate",
       intoDirectoryId: MULTI_DRIVE_STAGING_HANDLE,
     });
+    expect(attempt.status).toBe("succeeded");
+    // Nothing mirrored yet: the file is still in staging, not at a season path.
+    expect(mirrored).toEqual([]);
 
-    // The bridge was asked exactly once, for the season that landed.
+    await coordinator.moveFiles({ fileIds: attempt.materializedFileIds, targetDirectoryId: multiDriveSeasonHandle(2) });
+
     expect(mirrored).toEqual([{ seasonNumber: 2, fileName: "S02E01.mp4" }]);
     expect(ensureCalls).toEqual([2]);
-    // The ids handed back belong to 115 — not the Quark landing.
-    expect(result.materializedFileIds.length).toBeGreaterThan(0);
-    for (const id of result.materializedFileIds) expect(id.startsWith("cs_115::")).toBe(true);
+
+    // 115 now really holds the episode — that is the whole point.
+    const on115 = await sim115.listVideoFiles(target115SeasonDir!);
+    expect(on115.map((f) => f.name)).toEqual(["S02E01.mp4"]);
   });
 
   it("does not mirror when the home drive is not 115 (a Quark landing stays a Quark landing)", async () => {
