@@ -757,6 +757,9 @@ export class MultiDriveStorageV2 implements StorageV2 {
     console.error(
       `[mirror] v2-start src=${input.landedStorageId} primary=${this.primaryStorageId} season=${input.seasonNumber} files=${input.landed.length}`,
     );
+    console.error(
+      `[mirror] v3-gate bridge=${this.rapidBridge ? "yes" : "null"} mirrorEpisode=${this.rapidBridge?.mirrorEpisode ? "yes" : "no"} ensureTargetDirs=${this.rapidBridge?.ensureTargetDirs ? "yes" : "no"}`,
+    );
     if (!this.rapidBridge?.mirrorEpisode) return;
     if (input.landed.length === 0) return;
     if (!this.primaryStorageId || input.landedStorageId === this.primaryStorageId) return;
