@@ -100,4 +100,40 @@ describe("createRapidBridgeFromEnv", () => {
       bridge!.tryLand({ seasonNumber: 1, targetStorageId: "cs_115", targetSeasonDirId: "d" }),
     ).resolves.toBe(false);
   });
+
+  // The overwhelmingly common case is "Quark has the show, 115 does not", so the
+  // bridge must be able to create the 115 side. Without this it could only ever
+  // fire on shows 115 already tracks.
+  describe("ensureTargetDirs", () => {
+    it("delegates to the view and returns the prepared dir id", async () => {
+      const bridge = createRapidBridgeFromEnv(
+        env,
+        view({ ensureTargetSeasonDir: async (s) => `/115/Season${s}` }),
+      );
+      await expect(
+        bridge!.ensureTargetDirs!({ seasonNumber: 3, targetStorageId: "cs_115" }),
+      ).resolves.toBe("/115/Season3");
+    });
+
+    it("returns null when the view offers no creator (auto-create off)", async () => {
+      const bridge = createRapidBridgeFromEnv(env, view());
+      await expect(
+        bridge!.ensureTargetDirs!({ seasonNumber: 1, targetStorageId: "cs_115" }),
+      ).resolves.toBeNull();
+    });
+
+    it("never throws when creation fails — caller falls through", async () => {
+      const bridge = createRapidBridgeFromEnv(
+        env,
+        view({
+          ensureTargetSeasonDir: async () => {
+            throw new Error("mkdir boom");
+          },
+        }),
+      );
+      await expect(
+        bridge!.ensureTargetDirs!({ seasonNumber: 1, targetStorageId: "cs_115" }),
+      ).resolves.toBeNull();
+    });
+  });
 });

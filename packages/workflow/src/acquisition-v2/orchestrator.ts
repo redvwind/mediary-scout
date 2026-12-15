@@ -15,6 +15,8 @@ import type { UserRequestPromptInput } from "./user-request-block.js";
 import { RealResourceProviderV2 } from "./real-provider-adapter.js";
 import type { StorageV2 } from "./storage-115-simulator.js";
 import { RealStorageV2 } from "./real-storage-adapter.js";
+import { mediaLibraryFolderName } from "../media-library-folder.js";
+import { createRapidBridgeFromEnv } from "../openlist-rapid-wiring.js";
 import {
   attachStagingCleanupUnverified,
   attachStagingKeptUnmoved,
@@ -909,6 +911,44 @@ function createStorageAdapter(
           typeof rawSize === "number" && Number.isFinite(rawSize) && rawSize > 0 ? rawSize : undefined;
         return { url, ...(sizeBytes === undefined ? {} : { sizeBytes }) };
       },
+      // Quark → 115 秒传. Off unless OPENLIST_RAPID_ENABLED=true, and the bridge
+      // returns null without a token / without a connected Quark drive, so a
+      // normal single-drive run is untouched. Bound to the coordinator so it can
+      // find-or-create the 115 side (the common case: Quark has the show, 115
+      // does not).
+      buildRapidBridge: (view) => createRapidBridgeFromEnv(process.env, {
+        targetStorageId:
+          (request.drives ?? []).find((d) => d.provider === "pan115")?.storageId ??
+          view.target.workflowRunId,
+        categoryKey: view.target.categoryKey,
+        showDirectoryName: mediaLibraryFolderName({
+          title: view.target.title,
+          year: view.target.year,
+          tmdbId: view.target.tmdbId,
+        }),
+        quark: view.quarkStorageId
+          ? {
+              storageId: view.quarkStorageId,
+              listSeasonVideos: (season) => view.listSeasonVideos(view.quarkStorageId!, season),
+            }
+          : null,
+        listTargetSeasonVideos: async (season) => {
+          for (const drive of request.drives ?? []) {
+            if (drive.provider !== "pan115") continue;
+            const videos = await view.listSeasonVideos(drive.storageId, season);
+            if (videos) return videos;
+          }
+          return [];
+        },
+        ensureTargetSeasonDir: async (season) => {
+          for (const drive of request.drives ?? []) {
+            if (drive.provider !== "pan115") continue;
+            const dir = await view.ensureSeasonDir(drive.storageId, season);
+            if (dir) return dir;
+          }
+          return null;
+        },
+      }),
     });
   }
   return new RealStorageV2({

@@ -223,6 +223,33 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** Pull the `.oss` seed files out of a `fs/list` body. Anything else in the
+ *  directory belongs to the user and is never considered. */
+export function listSeedEntries(
+  body: unknown,
+): Array<{ name: string; size: number; modifiedMs: number }> {
+  const data = isRecord(body) ? body.data : undefined;
+  const content = isRecord(data) && Array.isArray(data.content) ? data.content : [];
+  const out: Array<{ name: string; size: number; modifiedMs: number }> = [];
+  for (const entry of content) {
+    if (!isRecord(entry)) {
+      continue;
+    }
+    const name = entry.name;
+    if (typeof name !== "string" || !name.toLowerCase().endsWith(".oss")) {
+      continue;
+    }
+    if (entry.is_dir === true) {
+      continue;
+    }
+    const size = typeof entry.size === "number" && Number.isFinite(entry.size) ? entry.size : 0;
+    const modified = entry.modified;
+    const modifiedMs = typeof modified === "string" ? Date.parse(modified) : Number.NaN;
+    out.push({ name, size, modifiedMs: Number.isFinite(modifiedMs) ? modifiedMs : 0 });
+  }
+  return out;
+}
+
 /* ------------------------------------------------------------------ *
  * HTTP client
  * ------------------------------------------------------------------ */
@@ -289,7 +316,99 @@ export class OpenListRapidClient {
       seed_data: seed.seedData,
       path: targetPath,
     });
-    return parseRapidUploadResponse(body);
+    const outcome = parseRapidUploadResponse(body);
+    // The .oss artifact is a by-product, never something the user wants to keep:
+    // delete it as soon as the upload attempt is over (hit OR miss — a miss means
+    // the seed is useless too). Best-effort: a failure here must not turn a
+    // successful landing into an error.
+    await this.removeSeedArtifact(seed.fileName);
+    return outcome;
+  }
+
+  /** Delete one generated `.oss` artifact from the seed work dir. Best-effort. */
+  private async removeSeedArtifact(fileName: string): Promise<void> {
+    if (!fileName || fileName.includes("/")) {
+      return;
+    }
+    try {
+      await this.request("/api/fs/remove", {
+        dir: this.seedWorkDir,
+        names: [fileName],
+      });
+    } catch {
+      // Leftover seeds are cleaned by the sweep below, so this is not fatal.
+    }
+  }
+
+  /**
+   * Sweep stale seed artifacts from the work dir.
+   *
+   * Two independent limits, because either can be the binding one:
+   *  - `maxAgeMs`: a seed older than this is dead weight (the transfer it was
+   *    generated for finished long ago).
+   *  - `maxTotalBytes`: even young seeds must not grow without bound.
+   *
+   * Only `*.oss` files are touched — the work dir is a REAL user directory
+   * (`/Local/TV`), so anything that is not a seed artifact is out of scope.
+   * Returns what it deleted, for logging. Never throws.
+   */
+  async sweepSeedArtifacts(options: {
+    maxAgeMs: number;
+    maxTotalBytes: number;
+    now?: number;
+  }): Promise<{ deleted: string[]; freedBytes: number }> {
+    const now = options.now ?? Date.now();
+    let entries: Array<{ name: string; size: number; modifiedMs: number }> = [];
+    try {
+      const body = await this.request("/api/fs/list", {
+        path: this.seedWorkDir,
+        page: 1,
+        per_page: 500,
+        refresh: true,
+      });
+      entries = listSeedEntries(body);
+    } catch {
+      return { deleted: [], freedBytes: 0 };
+    }
+
+    const withAge = entries
+      .map((e) => ({ ...e, ageMs: now - e.modifiedMs }))
+      .sort((a, b) => b.ageMs - a.ageMs);
+
+    const doomed = new Set<string>();
+    let keptBytes = 0;
+    for (const entry of withAge) {
+      if (entry.ageMs > options.maxAgeMs) {
+        doomed.add(entry.name);
+      } else {
+        keptBytes += entry.size;
+      }
+    }
+    // Then enforce the size cap, oldest-first, among what age did not already free.
+    for (const entry of withAge) {
+      if (keptBytes <= options.maxTotalBytes) {
+        break;
+      }
+      if (doomed.has(entry.name)) {
+        continue;
+      }
+      doomed.add(entry.name);
+      keptBytes -= entry.size;
+    }
+    if (doomed.size === 0) {
+      return { deleted: [], freedBytes: 0 };
+    }
+
+    const names = [...doomed];
+    try {
+      await this.request("/api/fs/remove", { dir: this.seedWorkDir, names });
+    } catch {
+      return { deleted: [], freedBytes: 0 };
+    }
+    const freedBytes = withAge
+      .filter((e) => doomed.has(e.name))
+      .reduce((sum, e) => sum + e.size, 0);
+    return { deleted: names, freedBytes };
   }
 
   /**
