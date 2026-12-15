@@ -754,6 +754,9 @@ export class MultiDriveStorageV2 implements StorageV2 {
     landedStorageId: string;
     seasonNumber: number;
   }): Promise<void> {
+    console.info(
+      `[mirror] start src=${input.landedStorageId} primary=${this.primaryStorageId} season=${input.seasonNumber} files=${input.landed.length}`,
+    );
     if (!this.rapidBridge?.mirrorEpisode) return;
     if (input.landed.length === 0) return;
     if (!this.primaryStorageId || input.landedStorageId === this.primaryStorageId) return;
@@ -762,6 +765,7 @@ export class MultiDriveStorageV2 implements StorageV2 {
 
     // Files are in the source season dir now; one listing maps ids → names.
     const sourceSeasonDir = this.seasonDirIdFor(input.landedStorageId, input.seasonNumber);
+    console.info(`[mirror] sourceSeasonDir=${sourceSeasonDir}`);
     if (!sourceSeasonDir) return;
     let names = new Map<string, string>();
     try {
@@ -784,6 +788,7 @@ export class MultiDriveStorageV2 implements StorageV2 {
     } catch {
       targetSeasonDir = null;
     }
+    console.info(`[mirror] targetSeasonDir=${targetSeasonDir}`);
     if (!targetSeasonDir) return;
     primary.seasonDirectoryIds.set(input.seasonNumber, targetSeasonDir);
     this.dirToDrive.set(this.scopedId(primary.drive.storageId, targetSeasonDir), {
@@ -796,12 +801,14 @@ export class MultiDriveStorageV2 implements StorageV2 {
       const fileName = names.get(raw) ?? names.get(this.unscopedId(raw).rawId);
       if (!fileName) continue;
       try {
-        await this.rapidBridge.mirrorEpisode({
+        const out = await this.rapidBridge.mirrorEpisode({
           seasonNumber: input.seasonNumber,
           targetStorageId: primary.drive.storageId,
           fileName,
         });
-      } catch {
+        console.info(`[mirror] landed ${fileName} -> ${JSON.stringify(out)}`);
+      } catch (e) {
+        console.error(`[mirror] failed ${fileName}: ${String(e).slice(0, 200)}`);
         // best-effort: a miss leaves the (valid) source copy in place
       }
     }
@@ -1050,7 +1057,17 @@ export class MultiDriveStorageV2 implements StorageV2 {
       // Now that the episodes sit in their season dir, mirror them onto the home
       // drive (115) if they came from another brand. This is the only point where
       // both sides have the file at the mirrored path OpenList derives.
+      //
+      // Resolve the season from the HANDLE, not from seasonDirectoryIds: a move
+      // target that came from listSubdirectories never went through
+      // ensureDriveSeasonDir, so the cache has no entry for it and the old lookup
+      // returned null — the mirror silently never ran (巴西篇 S02, 2026-12-15).
       const season = this.seasonNumberForDir(realDirId, state);
+      if (process.env.DBG_MIRROR) {
+        console.info(
+          `[move] storage=${storageId} realDir=${realDirId} moved=${movedHere.length} season=${season}`,
+        );
+      }
       if (movedHere.length > 0 && season !== null) {
         await this.mirrorEpisodesToPrimary({
           landed: movedHere,
