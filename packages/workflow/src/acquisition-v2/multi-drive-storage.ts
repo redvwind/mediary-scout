@@ -772,7 +772,9 @@ export class MultiDriveStorageV2 implements StorageV2 {
       const source = this.states.get(input.landedStorageId)!;
       const videos = await source.drive.storage.listVideoFiles(sourceSeasonDir);
       names = new Map(videos.map((v) => [v.id, v.name]));
-    } catch {
+      console.info(`[mirror] source videos=${videos.length} names=${[...names.values()].slice(0, 3).join(",")}`);
+    } catch (e) {
+      console.error(`[mirror] source listing failed: ${String(e).slice(0, 200)}`);
       return;
     }
 
@@ -797,9 +799,10 @@ export class MultiDriveStorageV2 implements StorageV2 {
     });
     this.dirToDrive.set(targetSeasonDir, { storageId: primary.drive.storageId, realDirId: targetSeasonDir });
 
+    let missing = 0;
     for (const raw of input.landed) {
       const fileName = names.get(raw) ?? names.get(this.unscopedId(raw).rawId);
-      if (!fileName) continue;
+      if (!fileName) { missing += 1; continue; }
       try {
         const out = await this.rapidBridge.mirrorEpisode({
           seasonNumber: input.seasonNumber,
