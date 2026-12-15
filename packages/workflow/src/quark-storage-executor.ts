@@ -229,7 +229,8 @@ export class QuarkStorageExecutor implements StorageExecutor {
     }
 
     const after = await this.listVideoFiles(safeDirectoryId);
-    const materializedFileIds = after.filter((f) => !before.has(f.id)).map((f) => f.id);
+    const landed = after.filter((f) => !before.has(f.id));
+    const materializedFileIds = landed.map((f) => f.id);
     const status: TransferStatus = providerMessage
       ? "failed"
       : materializedFileIds.length > 0
@@ -245,6 +246,10 @@ export class QuarkStorageExecutor implements StorageExecutor {
         providerMessage ||
         (status === "no_target_change" ? "转存完成但目标目录未出现新视频" : ""),
       materializedFileIds,
+      // Parallel to materializedFileIds. A Quark save can land a taken name as
+      // `name(1).ext`, so the landing name is the only trustworthy path segment —
+      // the 115 rapid-upload needs it to point OpenList at the real file.
+      ...(landed.length > 0 ? { materializedNames: landed.map((f) => f.name) } : {}),
     };
     this.nextTransferNumber += 1;
     return attempt;

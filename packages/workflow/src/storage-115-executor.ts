@@ -186,6 +186,8 @@ export interface ProtectedStorage115ExecutorOptions {
   offlineMaterializeAttempts?: number;
   offlineMaterializePollMs?: number;
   sleep?: (ms: number) => Promise<void>;
+  /** 秒传 fallback. Passed through to the executor unchanged. */
+  rapidFallback?: RapidFallbackPort;
 }
 
 export type Pan115ApiGuardEventKind =

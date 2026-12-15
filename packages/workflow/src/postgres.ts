@@ -300,6 +300,7 @@ const SCHEMA = `
   );
   ALTER TABLE episode_copies ADD COLUMN IF NOT EXISTS file_status text NOT NULL DEFAULT 'present';
   ALTER TABLE episode_copies ADD COLUMN IF NOT EXISTS verified_at text;
+  ALTER TABLE episode_copies ADD COLUMN IF NOT EXISTS file_name text;
   CREATE TABLE IF NOT EXISTS playback_progress (
     account_id text NOT NULL,
     tmdb_id int NOT NULL,
@@ -1760,13 +1761,15 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
         const explicitStatus = copy.fileStatus ?? null;
         const explicitVerifiedAt = copy.verifiedAt ?? null;
         await client.query(
-          "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at) " +
-            "VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, COALESCE($9::text, 'present'), $10::text) " +
+          "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at, file_name) " +
+            "VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, COALESCE($9::text, 'present'), $10::text, $11::text) " +
             "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO UPDATE SET " +
             // Unknown facts (no file ids, no size, no quality) never erase known ones.
             "file_ids = CASE WHEN jsonb_array_length(EXCLUDED.file_ids) > 0 THEN EXCLUDED.file_ids ELSE episode_copies.file_ids END, " +
             "size_bytes = COALESCE(EXCLUDED.size_bytes, episode_copies.size_bytes), " +
             "quality = COALESCE(EXCLUDED.quality, episode_copies.quality), " +
+            // Same rule for the landing name: only a known name overwrites.
+            "file_name = COALESCE(EXCLUDED.file_name, episode_copies.file_name), " +
             "run_id = EXCLUDED.run_id, recorded_at = EXCLUDED.recorded_at, " +
             // Preserve existing missing_on_drive tombstone when an inventory refresh omits fileStatus
             // for the same physical fileIds; reset only when explicit or when genuinely new fileIds land.
@@ -1790,6 +1793,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
             copy.recordedAt,
             explicitStatus,
             explicitVerifiedAt,
+            copy.fileName ?? null,
           ],
         );
       }
@@ -1803,8 +1807,8 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     await this.withTransaction(async (client) => {
       for (const copy of copies) {
         const res = await client.query(
-          "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at) " +
-            "VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, COALESCE($9::text, 'present'), $10::text) " +
+          "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at, file_name) " +
+            "VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, COALESCE($9::text, 'present'), $10::text, $11::text) " +
             "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO NOTHING",
           [
             copy.trackedSeasonId,
@@ -1817,6 +1821,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
             copy.recordedAt,
             copy.fileStatus ?? null,
             copy.verifiedAt ?? null,
+            copy.fileName ?? null,
           ],
         );
         inserted += Number(res.rowCount ?? 0);
@@ -1893,7 +1898,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
   async listEpisodeCopies(trackedSeasonId: string): Promise<EpisodeCopy[]> {
     await this.ensureSchema();
     const result = await this.pool.query<PgEpisodeCopyRow>(
-      "SELECT tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at " +
+      "SELECT tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at, file_name " +
         "FROM episode_copies WHERE tracked_season_id = $1 ORDER BY episode_code, storage_id",
       [trackedSeasonId],
     );
@@ -1904,7 +1909,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     if (trackedSeasonIds.length === 0) return [];
     await this.ensureSchema();
     const result = await this.pool.query<PgEpisodeCopyRow>(
-      "SELECT tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at " +
+      "SELECT tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at, file_name " +
         "FROM episode_copies WHERE tracked_season_id = ANY($1::text[]) ORDER BY tracked_season_id, episode_code, storage_id",
       [[...trackedSeasonIds]],
     );
@@ -3012,6 +3017,7 @@ interface PgEpisodeCopyRow {
   recorded_at: string;
   file_status: string | null;
   verified_at: string | null;
+  file_name: string | null;
 }
 
 function mapPgEpisodeCopyRow(row: PgEpisodeCopyRow): EpisodeCopy {
@@ -3030,6 +3036,9 @@ function mapPgEpisodeCopyRow(row: PgEpisodeCopyRow): EpisodeCopy {
   }
   if (row.verified_at) {
     out.verifiedAt = String(row.verified_at);
+  }
+  if (row.file_name) {
+    out.fileName = String(row.file_name);
   }
   return out;
 }

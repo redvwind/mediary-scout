@@ -340,7 +340,7 @@ interface TouchedSeasonDriveScan {
   drive: NonNullable<BridgedV2Result["touchedTargetDrives"]>[number];
   seasonDirId: string;
   videoFiles: Array<{ id: string; name?: string; sizeBytes: number; episodeCode: string | null }>;
-  byEp: Map<string, { fileIds: string[]; sizeBytes: number }>;
+  byEp: Map<string, { fileIds: string[]; sizeBytes: number; fileName?: string }>;
   /** Video files whose names name no episode. */
   unmappedFileCount: number;
 }
@@ -359,7 +359,7 @@ async function scanTouchedSeasonDrives(
       } catch {
         videoFiles = [];
       }
-      const byEp = new Map<string, { fileIds: string[]; sizeBytes: number }>();
+      const byEp = new Map<string, { fileIds: string[]; sizeBytes: number; fileName?: string }>();
       let unmappedFileCount = 0;
       for (const vf of videoFiles) {
         const code = inferSeasonFileEpisodeCode(vf.name, seasonNumber, vf.episodeCode);
@@ -372,6 +372,11 @@ async function scanTouchedSeasonDrives(
         const cur = byEp.get(code) ?? { fileIds: [], sizeBytes: 0 };
         cur.fileIds.push(vf.id);
         cur.sizeBytes += vf.sizeBytes;
+        // First named file wins — a code that resolves to several files takes the
+        // first one's name, which is what the 秒传 path needs to point at.
+        if (cur.fileName === undefined && typeof vf.name === "string" && vf.name.length > 0) {
+          cur.fileName = vf.name;
+        }
         byEp.set(code, cur);
       }
       return { drive, seasonDirId, videoFiles, byEp, unmappedFileCount };
@@ -597,6 +602,7 @@ async function recordTouchedSeasonCopies(input: {
         quality: null,
         runId: input.runId,
         recordedAt: input.recordedAt,
+        ...(info?.fileName ? { fileName: info.fileName } : {}),
       });
     }
 

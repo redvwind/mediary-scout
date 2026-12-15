@@ -54,6 +54,22 @@ export interface MultiDriveStorageV2Options {
   buildDriveAdapter: (drive: AcquisitionDriveContext) => StorageV2 & { attempts?: () => TransferAttempt[] };
   /** Resolve a candidate's raw URL and optional known size from its ID/alias. */
   resolveCandidate: (candidateId: string) => MultiDriveCandidateInfo | undefined;
+  /** Cross-drive 秒传 bridge (Quark → 115). When present, a transfer targeting a
+   *  `pan115` drive first asks the bridge whether the SAME episode already exists
+   *  on a connected Quark drive; if so the file is hash-landed on 115 instead of
+   *  re-downloaded. Absent ⇒ transfers behave exactly as before. */
+  rapidBridge?: RapidBridge;
+}
+
+/** Best-effort cross-drive rapid landing. Implementations must NEVER throw:
+ *  a miss or error is a silent fall-through to the normal transfer. */
+export interface RapidBridge {
+  /** Returns true when the episode was hash-landed into `targetSeasonDirId`. */
+  tryLand(input: {
+    seasonNumber: number;
+    targetStorageId: string;
+    targetSeasonDirId: string;
+  }): Promise<boolean>;
 }
 
 interface DriveRuntimeState {
@@ -94,6 +110,7 @@ export class MultiDriveStorageV2 implements StorageV2 {
   private readonly fileToDrive = new Map<string, string>();
   private readonly dirToDrive = new Map<string, { storageId: string; realDirId: string }>();
   private lastTouchedStorageId: string | null = null;
+  private readonly rapidBridge: RapidBridge | undefined;
 
   constructor(options: MultiDriveStorageV2Options) {
     if (options.drives.length === 0) {
@@ -103,6 +120,7 @@ export class MultiDriveStorageV2 implements StorageV2 {
     this.primaryStorageId = options.primaryStorageId ?? options.drives[0]!.storageId;
     this.target = options.target;
     this.resolveCandidate = options.resolveCandidate;
+    this.rapidBridge = options.rapidBridge;
     for (const drive of options.drives) {
       this.states.set(drive.storageId, {
         drive,
@@ -117,6 +135,15 @@ export class MultiDriveStorageV2 implements StorageV2 {
     if (this.orderedDrives.length <= 1) return rawId;
     if (rawId.startsWith(`${storageId}::`)) return rawId;
     return `${storageId}::${rawId}`;
+  }
+
+  /** The season number whose resolved directory is `realDirId` on `state`, or null
+   *  when the id is not a season dir on that drive (e.g. staging / movie dir). */
+  private seasonNumberForDir(realDirId: string, state: DriveRuntimeState): number | null {
+    for (const [season, dirId] of state.seasonDirectoryIds) {
+      if (dirId === realDirId) return season;
+    }
+    return null;
   }
 
   private unscopedId(id: string): { storageId?: string; rawId: string } {
@@ -520,6 +547,52 @@ export class MultiDriveStorageV2 implements StorageV2 {
   }): Promise<TransferAttemptResult> {
     const state = this.resolveDriveForCandidate(input.candidateId, input.storageId);
     const { realDirId } = await this.resolveRealDir(input.intoDirectoryId, state);
+
+    // Cross-drive 秒传 FIRST, before any 115 transfer quota is spent.
+    //
+    // Only for a 115 target and only when the episode is PROVEN to already exist
+    // on a connected Quark drive — the bridge resolves that itself and returns
+    // false on any doubt. A false is a silent fall-through, never an error: the
+    // normal transfer below is authoritative.
+    if (this.rapidBridge && state.drive.provider === "pan115") {
+      const seasonNumber = this.seasonNumberForDir(realDirId, state);
+      if (seasonNumber !== null) {
+        let landed = false;
+        try {
+          landed = await this.rapidBridge.tryLand({
+            seasonNumber,
+            targetStorageId: state.drive.storageId,
+            targetSeasonDirId: realDirId,
+          });
+        } catch {
+          landed = false;
+        }
+        if (landed) {
+          this.lastTouchedStorageId = state.drive.storageId;
+          // The bridge lands the exact file; resolve the ids already in the dir so
+          // the workflow sees a real materialization, same shape as a normal hit.
+          let fileIds: string[] = [];
+          try {
+            fileIds = (await state.drive.storage.listVideoFiles(realDirId)).map((f) => f.id);
+          } catch {
+            fileIds = [];
+          }
+          if (fileIds.length > 0) {
+            const scopedIds = fileIds.map((fid) => {
+              const scoped = this.scopedId(state.drive.storageId, fid);
+              this.fileToDrive.set(scoped, state.drive.storageId);
+              return scoped;
+            });
+            return {
+              status: "succeeded",
+              materializedFileIds: scopedIds,
+              providerMessage: "秒传命中(夸克→115)",
+            };
+          }
+        }
+      }
+    }
+
     this.lastTouchedStorageId = state.drive.storageId;
     const result = await state.adapter.transferCandidate({
       candidateId: input.candidateId,

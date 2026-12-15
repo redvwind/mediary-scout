@@ -159,7 +159,7 @@ describe("verifySubtitleAgainstTarget", () => {
   it("blocks a tv target with no episode code at all", () => {
     const result = verifySubtitleAgainstTarget({
       document: parseSrtCues(goodSrt()),
-      target: { ...tvTarget, episodeCode: undefined },
+      target: (({ episodeCode: _omit, ...rest }) => rest)(tvTarget),
       fileName: "槲寄生谋杀案.S01E02.zh.srt",
     });
     expect(result.findings.map((f) => f.code)).toContain("SUBTITLE_TARGET_MISSING_EPISODE");

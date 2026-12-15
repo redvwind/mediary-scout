@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import type { ResourceCandidate } from "../src/domain.js";
-import { Storage115Executor, type RapidFallbackPort } from "../src/storage-115-executor.js";
-import type { Pan115StorageApi } from "../src/pan115-cookie-client.js";
+import {
+  Storage115Executor,
+  type Pan115StorageApi,
+  type RapidFallbackPort,
+} from "../src/storage-115-executor.js";
 
 /**
  * These tests pin the ONE thing the rapid branch must get right: a hit must
@@ -16,7 +19,7 @@ function candidate(overrides: Partial<ResourceCandidate> = {}): ResourceCandidat
     snapshotId: "snap_1",
     index: 0,
     title: "低俗小说 (1994)",
-    type: "share",
+    type: "115",
     source: "pansou",
     providerPayload: { url: "https://115.com/s/abc123?password=x" },
     ...overrides,
