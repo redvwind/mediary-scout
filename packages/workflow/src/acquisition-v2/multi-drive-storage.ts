@@ -1,4 +1,4 @@
-import type { TransferAttempt } from "../domain.js";
+import type { TransferAttempt, VerifiedFile } from "../domain.js";
 import { ensureMediaLibraryDirectory, findExistingMediaLibraryDirectory } from "../media-library-folder.js";
 import { formatByteSize, formatDriveSpaceSummary } from "../domain.js";
 import type { AcquisitionDriveContext, StorageExecutor } from "../ports.js";
@@ -59,6 +59,22 @@ export interface MultiDriveStorageV2Options {
    *  on a connected Quark drive; if so the file is hash-landed on 115 instead of
    *  re-downloaded. Absent ⇒ transfers behave exactly as before. */
   rapidBridge?: RapidBridge;
+  /** Build a bridge bound to THIS coordinator, so it can use the coordinator's
+   *  own idempotent directory creation instead of duplicating that logic.
+   *  Returns null when the capability is off/unconfigured. Takes precedence over
+   *  `rapidBridge` when both are given (the bound one is strictly more capable). */
+  buildRapidBridge?: (view: RapidBridgeCoordinatorView) => RapidBridge | null;
+}
+
+/** What a coordinator-bound bridge needs from the coordinator. */
+export interface RapidBridgeCoordinatorView {
+  target: MultiDriveTargetSpec;
+  /** The connected Quark drive, when one exists. */
+  quarkStorageId: string | null;
+  /** Idempotent find-or-create of the 115 side's `Season NN` dir. */
+  ensureSeasonDir: (storageId: string, seasonNumber: number) => Promise<string | null>;
+  /** Videos in a drive's season dir, or null when that dir does not exist. */
+  listSeasonVideos: (storageId: string, seasonNumber: number) => Promise<VerifiedFile[] | null>;
 }
 
 /** Best-effort cross-drive rapid landing. Implementations must NEVER throw:
@@ -70,6 +86,15 @@ export interface RapidBridge {
     targetStorageId: string;
     targetSeasonDirId: string;
   }): Promise<boolean>;
+  /** Optional pre-flight: makes sure the 115-side show/season directories exist
+   *  so a rapid landing has somewhere to go. The overwhelmingly common case is
+   *  "Quark has the show, 115 does not", so without this the bridge could only
+   *  ever fire on shows 115 already tracks. Returns the season dir id to land
+   *  into, or null when it could not be prepared. Never throws. */
+  ensureTargetDirs?(input: {
+    seasonNumber: number;
+    targetStorageId: string;
+  }): Promise<string | null>;
 }
 
 interface DriveRuntimeState {
@@ -120,7 +145,6 @@ export class MultiDriveStorageV2 implements StorageV2 {
     this.primaryStorageId = options.primaryStorageId ?? options.drives[0]!.storageId;
     this.target = options.target;
     this.resolveCandidate = options.resolveCandidate;
-    this.rapidBridge = options.rapidBridge;
     for (const drive of options.drives) {
       this.states.set(drive.storageId, {
         drive,
@@ -129,6 +153,41 @@ export class MultiDriveStorageV2 implements StorageV2 {
         seasonDirectoryPromises: new Map(),
       });
     }
+    // A coordinator-bound bridge is strictly more capable (it can create the 115
+    // side's directories), so it wins when both are supplied.
+    this.rapidBridge =
+      options.buildRapidBridge?.(this.rapidBridgeView()) ?? options.rapidBridge;
+  }
+
+  /** Everything a coordinator-bound bridge may do on the coordinator's behalf. */
+  private rapidBridgeView(): RapidBridgeCoordinatorView {
+    const quarkDrive = this.orderedDrives.find((d) => d.provider === "quark") ?? null;
+    return {
+      target: this.target,
+      quarkStorageId: quarkDrive?.storageId ?? null,
+      ensureSeasonDir: async (storageId, seasonNumber) => {
+        const state = this.states.get(storageId);
+        if (!state) return null;
+        try {
+          return await this.ensureDriveSeasonDir(state, seasonNumber);
+        } catch {
+          return null;
+        }
+      },
+      listSeasonVideos: async (storageId, seasonNumber) => {
+        const state = this.states.get(storageId);
+        if (!state) return null;
+        // Read-only lookup first: a drive that does not track this season yet
+        // must not get a directory created just to answer "what is in there".
+        try {
+          const found = await this.findExistingSeasonDirReadOnly(state, seasonNumber);
+          if (!found) return null;
+          return await state.drive.storage.listVideoFiles(found);
+        } catch {
+          return null;
+        }
+      },
+    };
   }
 
   private scopedId(storageId: string, rawId: string): string {
@@ -558,11 +617,35 @@ export class MultiDriveStorageV2 implements StorageV2 {
       const seasonNumber = this.seasonNumberForDir(realDirId, state);
       if (seasonNumber !== null) {
         let landed = false;
+        let bridgeSeasonDirId = realDirId;
         try {
+          // The common case is "Quark has the show, 115 does not" — without
+          // pre-creating the 115 side the bridge could never fire there. The
+          // bridge owns that idempotent find-or-create and reports which season
+          // dir to land into; a null means it could not prepare one and we simply
+          // fall through to the normal transfer.
+          if (this.rapidBridge.ensureTargetDirs) {
+            const prepared = await this.rapidBridge.ensureTargetDirs({
+              seasonNumber,
+              targetStorageId: state.drive.storageId,
+            });
+            if (prepared) {
+              bridgeSeasonDirId = prepared;
+              state.seasonDirectoryIds.set(seasonNumber, prepared);
+              const scopedPrepared = this.scopedId(state.drive.storageId, prepared);
+              this.dirToDrive.set(scopedPrepared, {
+                storageId: state.drive.storageId,
+                realDirId: prepared,
+              });
+              this.dirToDrive.set(prepared, { storageId: state.drive.storageId, realDirId: prepared });
+            } else {
+              bridgeSeasonDirId = realDirId;
+            }
+          }
           landed = await this.rapidBridge.tryLand({
             seasonNumber,
             targetStorageId: state.drive.storageId,
-            targetSeasonDirId: realDirId,
+            targetSeasonDirId: bridgeSeasonDirId,
           });
         } catch {
           landed = false;
@@ -573,7 +656,7 @@ export class MultiDriveStorageV2 implements StorageV2 {
           // the workflow sees a real materialization, same shape as a normal hit.
           let fileIds: string[] = [];
           try {
-            fileIds = (await state.drive.storage.listVideoFiles(realDirId)).map((f) => f.id);
+            fileIds = (await state.drive.storage.listVideoFiles(bridgeSeasonDirId)).map((f) => f.id);
           } catch {
             fileIds = [];
           }

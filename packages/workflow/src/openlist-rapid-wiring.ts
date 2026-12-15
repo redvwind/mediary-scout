@@ -40,6 +40,14 @@ export const RAPID_ENV_KEYS = {
  *  point at a real one. Override with OPENLIST_SEED_WORK_DIR. */
 export const DEFAULT_SEED_WORK_DIR = "/Local/TV";
 
+/** Seed-artifact retention. Measured on real data: a `.oss` seed for a 1.5 GiB
+ *  file is 859 bytes, so the cap is about COUNT safety, not disk pressure —
+ *  8 MiB ≈ 9,700 seeds, far beyond any realistic backlog, while still bounding a
+ *  runaway loop. Age is the primary limit: a seed older than a week belongs to a
+ *  transfer that finished long ago. Both overridable via env. */
+export const SEED_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+export const SEED_MAX_TOTAL_BYTES = 8 * 1024 * 1024;
+
 export interface RapidWiringDeps {
   /** List the 115 destination directory so a hit can be resolved to file ids.
    *  Injected because listing is the caller's executor, not OpenList. */
@@ -167,6 +175,12 @@ export interface RapidBridgeDriveView {
   } | null;
   /** Lists the 115 season dir's videos (used to confirm the landing). */
   listTargetSeasonVideos: (seasonNumber: number) => Promise<VerifiedFile[]>;
+  /** Idempotent find-or-create of the 115 side's show + `Season NN` dirs.
+   *  Supplied by the storage coordinator (it owns the executors and the
+   *  category parent ids). Returns the season dir id, or null when it could not
+   *  be prepared. Omitted ⇒ no auto-create, and the bridge only fires on shows
+   *  115 already tracks. */
+  ensureTargetSeasonDir?: (seasonNumber: number) => Promise<string | null>;
 }
 
 /** Episode-code matcher: prefers an exact `SxxExx`, falls back to the season-
@@ -212,6 +226,16 @@ export function createRapidBridgeFromEnv(
   const quarkDrive = view.quark;
 
   return {
+    async ensureTargetDirs(input): Promise<string | null> {
+      if (!view.ensureTargetSeasonDir) {
+        return null;
+      }
+      try {
+        return await view.ensureTargetSeasonDir(input.seasonNumber);
+      } catch {
+        return null;
+      }
+    },
     async tryLand(input): Promise<boolean> {
       try {
         const quarkVideos = await quarkDrive.listSeasonVideos(input.seasonNumber);
@@ -250,7 +274,20 @@ export function createRapidBridgeFromEnv(
 
         // Confirm the landing rather than trust the API alone.
         const after = await view.listTargetSeasonVideos(input.seasonNumber).catch(() => []);
-        return after.some((v) => v.name === candidateFile.name);
+        const landed = after.some((v) => v.name === candidateFile.name);
+        // Opportunistic seed cleanup: the per-transfer delete above covers the
+        // common case, this catches leftovers from runs that died mid-flight.
+        // Best-effort and rate-limited by its own cheapness (one list + maybe
+        // one remove), never allowed to affect the transfer outcome.
+        if (landed) {
+          await client
+            .sweepSeedArtifacts({
+              maxAgeMs: SEED_MAX_AGE_MS,
+              maxTotalBytes: SEED_MAX_TOTAL_BYTES,
+            })
+            .catch(() => ({ deleted: [], freedBytes: 0 }));
+        }
+        return landed;
       } catch {
         return false;
       }
