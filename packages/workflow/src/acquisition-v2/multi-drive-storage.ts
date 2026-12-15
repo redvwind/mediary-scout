@@ -754,8 +754,8 @@ export class MultiDriveStorageV2 implements StorageV2 {
     landedStorageId: string;
     seasonNumber: number;
   }): Promise<void> {
-    console.info(
-      `[mirror] start src=${input.landedStorageId} primary=${this.primaryStorageId} season=${input.seasonNumber} files=${input.landed.length}`,
+    console.error(
+      `[mirror] v2-start src=${input.landedStorageId} primary=${this.primaryStorageId} season=${input.seasonNumber} files=${input.landed.length}`,
     );
     if (!this.rapidBridge?.mirrorEpisode) return;
     if (input.landed.length === 0) return;
