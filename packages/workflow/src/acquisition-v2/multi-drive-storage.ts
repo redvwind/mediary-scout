@@ -761,6 +761,7 @@ export class MultiDriveStorageV2 implements StorageV2 {
     if (input.landed.length === 0) return;
     if (!this.primaryStorageId || input.landedStorageId === this.primaryStorageId) return;
     const primary = this.states.get(this.primaryStorageId);
+    console.error(`[mirror] primary found=${Boolean(primary)} provider=${primary?.drive.provider}`);
     if (!primary || primary.drive.provider !== "pan115") return;
 
     // Files are in the source season dir now; one listing maps ids → names.
