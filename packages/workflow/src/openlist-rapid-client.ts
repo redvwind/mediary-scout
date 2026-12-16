@@ -472,8 +472,16 @@ export class OpenListRapidClient {
     if (tid) {
       try {
         return await this.awaitSeedTask(tid);
-      } catch {
-        // fall through to the on-disk artifact below
+      } catch (e) {
+        // Only the ambiguous "task not found" (OpenList answers the async task
+        // endpoint with code:404 even after the seed is written) is worth a disk
+        // fallback. A DEFINITIVE failure (state 7 / auth / poll-ceiling timeout)
+        // is surfaced as-is — falling back there would hang for the whole ceiling
+        // and mask a real error.
+        const message = String((e as Error)?.message ?? e);
+        if (!/task not found/i.test(message)) {
+          throw e;
+        }
       }
     }
     return this.awaitSeedOnDisk(baseName, startedAt);

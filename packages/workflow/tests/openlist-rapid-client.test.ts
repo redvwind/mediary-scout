@@ -275,6 +275,32 @@ describe("OpenListRapidClient", () => {
     await expect(client.generateSeed("/QuarkCookies/a.mkv")).rejects.toThrow(/read failed/);
   });
 
+  it("falls back to the .oss on disk when the async task answers 'task not found'", async () => {
+    // OpenList writes the seed to the work dir but the task-info endpoint answers
+    // code:404 "task not found" — the 巴西篇 S02 field failure. generateSeed must
+    // read <basename>.oss rather than give up.
+    const nowIso = new Date().toISOString();
+    const { fetchImpl } = fakeFetch((path) => {
+      if (path.endsWith("/seed/generate")) {
+        return { json: { code: 200, data: { async: true, task: { id: "t1" } } } };
+      }
+      if (path.endsWith("/task/seed_generate/info")) {
+        return { json: { code: 404, message: "task not found" } };
+      }
+      if (path.endsWith("/api/fs/list")) {
+        return {
+          json: { code: 200, data: { content: [{ name: "a.oss", size: 10, is_dir: false, modified: nowIso }] } },
+        };
+      }
+      // GET /d/... → the raw seed bytes
+      return { json: "SEEDDATA" };
+    });
+    const client = new OpenListRapidClient({ ...baseOptions, fetchImpl });
+    const artifact = await client.generateSeed("/QuarkCookies/a.mkv");
+    expect(artifact.fileName).toBe("a.oss");
+    expect(artifact.seedData.length).toBeGreaterThan(0);
+  });
+
   it("maps 401 to an auth error", async () => {
     const { fetchImpl } = fakeFetch(() => ({ status: 401, json: { code: 401 } }));
     const client = new OpenListRapidClient({ ...baseOptions, fetchImpl });
