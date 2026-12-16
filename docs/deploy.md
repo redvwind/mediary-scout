@@ -220,6 +220,7 @@ docker compose up -d        # 首次会构建 web 镜像,几分钟
   - **WSL2 部署注意**(#83 踩坑实录):容器内的 `127.0.0.1` 指容器自身,填 Windows 宿主上的代理要用 WSL2 虚拟网卡的宿主 IP;且 Windows 防火墙常拦截来自 WSL2 虚拟网卡的入站连接(即使代理软件开了「允许局域网连接」),需要放行防火墙或在 WSL2 内起一层转发(监听 0.0.0.0 转发到 127.0.0.1:代理端口),容器再指向 WSL2 自身 IP。
 - **Prowlarr**(设置 → 资源提供商):接入索引器聚合,磁力与 PanSou 结果合并,走 115 / 光鸭 / 123 的离线下载落盘(夸克、UC 和天翼没有可用的磁力接口)。
 - **换 PanSou 实例**(设置 → 资源提供商):默认用 compose 自带的;想指向别的实例/公共域名在此手填。
+- **OpenList 跨盘秒传**(`.env` 设 `OPENLIST_RAPID_ENABLED=true` 等):让「只有夸克有」的剧集在落夸克后自动经 OpenList 秒传镜像到 115。**`OPENLIST_TARGET_MOUNT` / `OPENLIST_QUARK_MOUNT` 必须带账号容器前缀**(`/115/<账号>`、`/QuarkCookies/<账号>`),否则拼出的 `TV/...` 指向不存在的根;完整清单与说明见 `.env.example`。
 
 ## 从你的设备访问
 
