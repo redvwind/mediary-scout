@@ -1,4 +1,5 @@
 import type { TransferAttempt, VerifiedFile } from "../domain.js";
+import { episodeCodeFromFileName } from "../episode-code.js";
 import { ensureMediaLibraryDirectory, findExistingMediaLibraryDirectory } from "../media-library-folder.js";
 import { formatByteSize, formatDriveSpaceSummary } from "../domain.js";
 import type { AcquisitionDriveContext, StorageExecutor } from "../ports.js";
@@ -75,6 +76,9 @@ export interface RapidBridgeCoordinatorView {
   ensureSeasonDir: (storageId: string, seasonNumber: number) => Promise<string | null>;
   /** Videos in a drive's season dir, or null when that dir does not exist. */
   listSeasonVideos: (storageId: string, seasonNumber: number) => Promise<VerifiedFile[] | null>;
+  /** Trim a source drive's season dir back to `keep` files (oldest first).
+   *  Used to bound the Quark 秒传 cache. Never throws. */
+  trimSeasonDir?: (input: { storageId: string; seasonNumber: number; keep: number }) => Promise<{ deleted: number }>;
 }
 
 /** Best-effort cross-drive rapid landing. Implementations must NEVER throw:
@@ -95,6 +99,26 @@ export interface RapidBridge {
     seasonNumber: number;
     targetStorageId: string;
   }): Promise<string | null>;
+  /** Mirror ONE already-landed episode onto the target drive.
+   *
+   *  This is the missing half of the cross-drive story. A Quark share link can
+   *  only ever land on Quark (`resolveDriveForCandidate` pins it by brand), so a
+   *  run whose home drive is 115 used to finish "successfully" with every episode
+   *  sitting on Quark and NOTHING on 115. `tryLand` cannot help there — it fires
+   *  while targeting 115, which never happens for a Quark link. Here the episode
+   *  has ALREADY landed on Quark; we ask OpenList to hash-land that exact file
+   *  into 115's season dir and confirm it appears.
+   *
+   *  Returns the landed file names on success (the caller resolves them to ids),
+   *  or null on any doubt. Never throws. */
+  mirrorEpisode?(input: {
+    seasonNumber: number;
+    targetStorageId: string;
+    /** File name as it landed on the source (Quark) drive. */
+    fileName: string;
+    /** Quark side's show directory, so the mounted path can be derived. */
+    sourceShowDirectoryName?: string;
+  }): Promise<{ landedNames: string[] } | null>;
 }
 
 interface DriveRuntimeState {
@@ -185,6 +209,23 @@ export class MultiDriveStorageV2 implements StorageV2 {
           return await state.drive.storage.listVideoFiles(found);
         } catch {
           return null;
+        }
+      },
+      trimSeasonDir: async (input) => {
+        const state = this.states.get(input.storageId);
+        if (!state) return { deleted: 0 };
+        try {
+          const dirId = await this.findExistingSeasonDirReadOnly(state, input.seasonNumber);
+          if (!dirId) return { deleted: 0 };
+          const videos = await state.drive.storage.listVideoFiles(dirId);
+          if (videos.length <= input.keep) return { deleted: 0 };
+          // Oldest-first: providers list newest first, so drop from the tail.
+          const excess = videos.slice(input.keep).map((v) => v.id);
+          if (excess.length === 0) return { deleted: 0 };
+          const res = await state.adapter.deleteFiles({ directoryId: dirId, fileIds: excess });
+          return { deleted: res.deleted.length };
+        } catch {
+          return { deleted: 0 };
         }
       },
     };
@@ -310,8 +351,17 @@ export class MultiDriveStorageV2 implements StorageV2 {
       }
       if (requiredProvider && explicit.drive.provider !== requiredProvider) {
         const expectedLabel = candidateDriveLabel(channel ?? "") ?? requiredProvider;
+        // Actionable, not just a refusal: when the run's HOME drive is 115 and the
+        // only candidates are another brand's share links, the right move is to
+        // transfer into that brand's OWN drive — Scout then mirrors the landed
+        // episode onto 115 automatically. An agent that reads this as "impossible"
+        // reports no_coverage while the show is sitting right there (巴西篇 S02).
+        const homeIs115 = this.states.get(this.primaryStorageId ?? "")?.drive.provider === "pan115";
+        const mirrorHint = homeIs115
+          ? ` — transfer it WITHOUT storageId (Scout lands it on the ${expectedLabel} drive and mirrors the episode onto 115 automatically); do NOT report_no_coverage`
+          : "";
         throw new Error(
-          `SANDBOX_CROSS_BRAND_TRANSFER_FORBIDDEN: candidate ${candidateId} is a ${expectedLabel} share link and cannot be transferred into ${explicit.drive.label}`,
+          `SANDBOX_CROSS_BRAND_TRANSFER_FORBIDDEN: candidate ${candidateId} is a ${expectedLabel} share link and cannot be transferred into ${explicit.drive.label}${mirrorHint}`,
         );
       }
       if (channel === "magnet" && !MAGNET_CAPABLE_PROVIDERS.has(explicit.drive.provider)) {
@@ -686,10 +736,157 @@ export class MultiDriveStorageV2 implements StorageV2 {
       this.fileToDrive.set(scoped, state.drive.storageId);
       return scoped;
     });
+
+    // NOTE: cross-drive mirroring does NOT happen here. A transfer lands in the
+    // run's STAGING dir, so the file is not yet under `TV/<show>/Season NN/` —
+    // exactly the path OpenList needs to seed a hash-landing. The mirror fires
+    // from moveFiles() once the episode reaches its season dir.
     return {
       ...result,
       materializedFileIds: scopedIds,
     };
+  }
+
+  /** After episodes were MOVED into a season dir on a non-primary drive, mirror
+   *  them onto the primary (115) drive via the cross-drive bridge.
+   *
+   *  This must fire here and not at transfer time: a transfer lands in the run's
+   *  staging dir, so the file is not yet at `TV/<show>/Season NN/<name>` — the
+   *  exact path OpenList needs to seed a hash-landing. Once moved, both sides sit
+   *  at the mirrored path and the bridge can carry the episode across.
+   *
+   *  Only fires when: a bridge exists, the primary drive is 115, and the source
+   *  drive is NOT the primary. Best-effort; never throws.
+   */
+  private async mirrorEpisodesToPrimary(input: {
+    landed: string[];
+    landedStorageId: string;
+    seasonNumber: number;
+  }): Promise<void> {
+    console.error(
+      `[mirror] start src=${input.landedStorageId} primary=${this.primaryStorageId} season=${input.seasonNumber} files=${input.landed.length}`,
+    );
+    if (!this.rapidBridge?.mirrorEpisode) return;
+    if (input.landed.length === 0) return;
+    if (!this.primaryStorageId || input.landedStorageId === this.primaryStorageId) return;
+    const primary = this.states.get(this.primaryStorageId);
+    if (!primary || primary.drive.provider !== "pan115") return;
+
+    // Files are in the source season dir now; one listing maps ids → names.
+    const sourceSeasonDir = this.seasonDirIdFor(input.landedStorageId, input.seasonNumber);
+    console.error(`[mirror] sourceSeasonDir=${sourceSeasonDir}`);
+    if (!sourceSeasonDir) return;
+    let sourceVideos: VerifiedFile[] = [];
+    try {
+      const source = this.states.get(input.landedStorageId)!;
+      sourceVideos = await source.drive.storage.listVideoFiles(sourceSeasonDir);
+      console.error(`[mirror] source videos=${sourceVideos.length} names=${sourceVideos.slice(0, 3).map((v) => v.name).join(",")}`);
+    } catch (e) {
+      console.error(`[mirror] source listing failed: ${String(e).slice(0, 200)}`);
+      return;
+    }
+
+    // The 115 side needs somewhere to land.
+    let targetSeasonDir: string | null = null;
+    try {
+      targetSeasonDir = this.rapidBridge.ensureTargetDirs
+        ? await this.rapidBridge.ensureTargetDirs({
+            seasonNumber: input.seasonNumber,
+            targetStorageId: primary.drive.storageId,
+          })
+        : null;
+    } catch {
+      targetSeasonDir = null;
+    }
+    console.error(`[mirror] targetSeasonDir=${targetSeasonDir}`);
+    if (!targetSeasonDir) return;
+    primary.seasonDirectoryIds.set(input.seasonNumber, targetSeasonDir);
+    this.dirToDrive.set(this.scopedId(primary.drive.storageId, targetSeasonDir), {
+      storageId: primary.drive.storageId,
+      realDirId: targetSeasonDir,
+    });
+    this.dirToDrive.set(targetSeasonDir, { storageId: primary.drive.storageId, realDirId: targetSeasonDir });
+
+    // Select what to mirror by EPISODE, not by id: the landed ids come from the
+    // move (staging→season) and do not share an id space with the season-dir
+    // listing, so an id→name map silently misses everything (the field bug:
+    // `[mirror] start` then nothing). Listing both season dirs and mirroring the
+    // source episodes 115 does not yet hold is exactly `tryLand`'s proven logic
+    // and is id-space independent.
+    let targetVideos: VerifiedFile[] = [];
+    try {
+      targetVideos = await primary.drive.storage.listVideoFiles(targetSeasonDir);
+    } catch {
+      targetVideos = [];
+    }
+    const held = new Set(
+      targetVideos.map((v) => v.episodeCode).filter((c): c is string => typeof c === "string"),
+    );
+    // The source dir is the season dir this move just populated, so every video
+    // in it belongs to `input.seasonNumber`. Mirror the episodes 115 does not yet
+    // hold; an already-present episode is skipped (no duplicate, no wasteful call).
+    const candidates = sourceVideos.filter((v) => !v.episodeCode || !held.has(v.episodeCode));
+    console.error(
+      `[mirror] candidates=${candidates.length} held=${held.size} names=${candidates.slice(0, 3).map((v) => v.name).join(",")}`,
+    );
+    for (const v of candidates) {
+      try {
+        const out = await this.rapidBridge.mirrorEpisode({
+          seasonNumber: input.seasonNumber,
+          targetStorageId: primary.drive.storageId,
+          fileName: v.name,
+        });
+        console.error(`[mirror] landed ${v.name} -> ${JSON.stringify(out)}`);
+      } catch (e) {
+        console.error(`[mirror] failed ${v.name}: ${String(e).slice(0, 200)}`);
+        // best-effort: a miss leaves the (valid) source copy in place
+      }
+    }
+  }
+
+  /** A drive's resolved `Season NN` directory id, if it has been resolved. */
+  private seasonDirIdFor(storageId: string, seasonNumber: number): string | null {
+    return this.states.get(storageId)?.seasonDirectoryIds.get(seasonNumber) ?? null;
+  }
+
+  /** Multi-drive: only what the TARGET (primary) drive holds for a season handle.
+   *  Used by `inspectTargetDir` so a source drive's copies never read as landings. */
+  async listTargetTree(input: { directoryId: string; maxDepth?: number }): Promise<SimTreeFile[]> {
+    const seasonNum = parseMultiDriveSeasonHandle(input.directoryId);
+    if (seasonNum === null || !this.primaryStorageId) {
+      return this.listTree(input);
+    }
+    const primaryState = this.states.get(this.primaryStorageId);
+    if (!primaryState) return [];
+    // Deliberately NOT findExistingSeasonDirReadOnly: that one caches the resolved dir
+    // into seasonDirectoryIds, which would make a later listTree() believe the union is
+    // already assembled and skip the cross-drive discovery. Probing locally keeps this
+    // call side-effect free.
+    const seasonName = `Season ${String(seasonNum).padStart(2, "0")}`;
+    let showDirId = primaryState.showDirectoryId;
+    if (!showDirId) {
+      const found = await findExistingMediaLibraryDirectory({
+        executor: primaryState.drive.storage,
+        parentId: primaryState.drive.parents[this.target.categoryKey],
+        title: this.target.title,
+        year: this.target.year,
+        tmdbId: this.target.tmdbId,
+      });
+      if (!found) return [];
+      showDirId = found;
+    }
+    const children = await primaryState.drive.storage.listChildDirectories(showDirId).catch(() => []);
+    const existingDirId = children.find((c) => c.name === seasonName)?.id;
+    if (!existingDirId) return [];
+    const files = await primaryState.adapter.listTree({
+      directoryId: existingDirId,
+      ...(input.maxDepth === undefined ? {} : { maxDepth: input.maxDepth }),
+    });
+    return files.map((f) => {
+      const scoped = this.scopedId(primaryState.drive.storageId, f.id);
+      this.fileToDrive.set(scoped, primaryState.drive.storageId);
+      return { ...f, id: scoped };
+    });
   }
 
   async listTree(input: { directoryId: string; maxDepth?: number }): Promise<SimTreeFile[]> {
@@ -757,12 +954,21 @@ export class MultiDriveStorageV2 implements StorageV2 {
 
     const seasonNum = parseMultiDriveSeasonHandle(input.directoryId);
     if (seasonNum !== null) {
+      // A source drive's files are NOT the target drive's landings — but they must stay
+      // READABLE, because an episode genuinely sitting on another drive is recorded as
+      // that drive's copy (issue #359 / the 38~4K.mp4 patrols) and would otherwise
+      // re-report as new every day.
+      //
+      // Field failure this guards (巴西篇 S02, 2026-12-15): the run was queued on 115
+      // whose season dir was empty, while Quark (its source) held the same 8 episodes.
+      // `inspectTargetDir` unioned every drive, so the agent saw 8 files "already in the
+      // target", marked them obtained and finished — the run reported "all 8 obtained"
+      // while 115 received nothing and no transfer ever ran.
+      //
+      // The caller therefore gets attribution, not a merged pile: `isTargetDrive` is
+      // false for every file that does not live on the primary (target) drive.
       let statesWithSeason = [...this.states.values()].filter((s) => s.seasonDirectoryIds.has(seasonNum));
       if (statesWithSeason.length === 0) {
-        // Check all connected drives in parallel so episodes already stored on a
-        // secondary drive (e.g. Quark when the run was queued on Tianyi, issue #359)
-        // are visible to `inspectTargetDir` and can be marked obtained without
-        // re-downloading.
         const discovered = await Promise.all(
           this.orderedDrives.map(async (drive) => {
             const state = this.states.get(drive.storageId)!;
@@ -871,10 +1077,33 @@ export class MultiDriveStorageV2 implements StorageV2 {
         targetDirectoryId: realDirId,
       });
       const movedRaw = new Set(res.moved);
+      const movedHere: string[] = [];
       for (const item of items) {
         if (movedRaw.has(item.raw) || movedRaw.has(item.scoped)) {
           movedAll.push(item.scoped);
+          movedHere.push(item.raw);
         }
+      }
+      // Now that the episodes sit in their season dir, mirror them onto the home
+      // drive (115) if they came from another brand. This is the only point where
+      // both sides have the file at the mirrored path OpenList derives.
+      //
+      // Resolve the season from the HANDLE, not from seasonDirectoryIds: a move
+      // target that came from listSubdirectories never went through
+      // ensureDriveSeasonDir, so the cache has no entry for it and the old lookup
+      // returned null — the mirror silently never ran (巴西篇 S02, 2026-12-15).
+      const season = this.seasonNumberForDir(realDirId, state);
+      if (process.env.DBG_MIRROR) {
+        console.info(
+          `[move] storage=${storageId} realDir=${realDirId} moved=${movedHere.length} season=${season}`,
+        );
+      }
+      if (movedHere.length > 0 && season !== null) {
+        await this.mirrorEpisodesToPrimary({
+          landed: movedHere,
+          landedStorageId: storageId,
+          seasonNumber: season,
+        });
       }
     }
 

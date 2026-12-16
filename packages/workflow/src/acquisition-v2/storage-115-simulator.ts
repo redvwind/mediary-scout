@@ -8,6 +8,9 @@
  * Built test-first, one capability at a time. No real 115, ever.
  */
 
+import type { VerifiedFile } from "../domain.js";
+import { episodeCodeFromFileName } from "../episode-code.js";
+
 export interface SimTreeFile {
   /** Stable file id (provider file id analogue). */
   id: string;
@@ -27,6 +30,9 @@ export interface TransferAttemptResult {
    *  surfaces this so the agent sees WHY a transfer failed and can distinguish a
    *  systemic account block from an ordinary dead link. */
   providerMessage?: string;
+  /** Names as the provider materialized them (a taken name may come back as
+   *  `name(1).ext`). Parallel to `materializedFileIds`. Optional. */
+  materializedNames?: string[];
   /** True when the executor reported no_target_change: the 转存 itself went through
    *  but nothing new appeared in the target within the settle window. On an
    *  async-copy brand (123's fire-copy) this can be a FALSE miss — the server-side
@@ -75,6 +81,14 @@ export interface StorageV2 {
    *  candidates and uses this to reject magnets/unknown links up front. */
   candidateLinkKind(candidateId: string): "share" | "magnet" | "unknown";
   listTree(input: { directoryId: string; maxDepth?: number }): Promise<SimTreeFile[]>;
+  /** Like listTree, but for a MULTI-DRIVE storage: only what the TARGET drive holds.
+   *  A season handle otherwise unions every connected drive, which lets a source drive
+   *  whose share happened to hold the same episodes pass them off as already-landed
+   *  ones — the agent then marks them obtained and finishes without transferring
+   *  anything (巴西篇 S02, 2026-12-15: 115 empty, Quark held the same 8 episodes, run
+   *  reported "all 8 obtained", 115 stayed empty). Single-drive storages omit it; the
+   *  sandbox falls back to listTree. */
+  listTargetTree?(input: { directoryId: string; maxDepth?: number }): Promise<SimTreeFile[]>;
   /** Recursive list of subdirectories under a directory (path relative to it) —
    *  the source of the wrapper-dir handle flatten removes. */
   listSubdirectories(input: { directoryId: string; maxDepth?: number }): Promise<Array<{ id: string; path: string }>>;
@@ -185,6 +199,27 @@ export class Storage115Simulator implements StorageV2 {
   /** Recursive, path-preserving snapshot of everything under a directory.
    *  Same walk as the real executors: the root is depth 1, and a directory
    *  deeper than maxDepth is not opened. Default 6. */
+  async listVideoFiles(directoryId: string): Promise<VerifiedFile[]> {
+    if (!this.dirs.has(directoryId)) {
+      throw new Error(`SIM_DIR_NOT_FOUND: ${directoryId}`);
+    }
+    this.spendBudget(1);
+    const out: VerifiedFile[] = [];
+    for (const file of this.files.values()) {
+      if (file.parentId !== directoryId) continue;
+      if (!VIDEO_EXTENSIONS.test(file.name)) continue;
+      out.push({
+        id: file.id,
+        storageDirectoryId: directoryId,
+        name: file.name,
+        sizeBytes: file.sizeBytes,
+        episodeCode: episodeCodeFromFileName(file.name),
+        providerFileId: file.id,
+      });
+    }
+    return out;
+  }
+
   async listTree(input: { directoryId: string; maxDepth?: number }): Promise<SimTreeFile[]> {
     if (!this.dirs.has(input.directoryId)) {
       throw new Error(`SIM_DIR_NOT_FOUND: ${input.directoryId}`);

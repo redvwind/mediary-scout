@@ -261,6 +261,11 @@ export interface TaskSandboxOptions {
    *  seasons, so its moveToSeason omits `season`. TV tasks NEVER use this — even a
    *  single-season TV task uses targetSeasonDirectoryIds so the season stays known. */
   targetMovieDirectoryId?: string;
+  /** What `inspectTargetDir` treats as the target's contents.
+   *  "target" (default) = only the drive this run lands on (acquisition runs).
+   *  "all" = every connected drive (patrols — issue #359). See
+   *  RunAcquisitionV2Request.inspectionScope. */
+  inspectionScope?: "target" | "all";
   /** Coverage need: the missing episode codes — which MAY span multiple seasons,
    *  e.g. ["S01E13","S04E07"] — or ["MOVIE"]. Coverage is met when every token
    *  has a markObtained-confirmed entry. Drives the §3 "no more side effects once
@@ -420,6 +425,8 @@ export class TaskSandbox {
   private readonly stagingDirectoryId: string | undefined;
   /** TV: season number -> scoped Season directory (multi-season distribution). */
   private readonly seasonDirs: Map<number, string>;
+  /** See options.inspectionScope. */
+  private readonly inspectionScope: "target" | "all";
   /** A movie task's one target directory (movies have no seasons). */
   private readonly movieDir: string | undefined;
   private readonly need: string[];
@@ -531,6 +538,7 @@ export class TaskSandbox {
       Object.entries(options.targetSeasonDirectoryIds ?? {}).map(([season, id]) => [Number(season), id]),
     );
     this.movieDir = options.targetMovieDirectoryId;
+    this.inspectionScope = options.inspectionScope === "all" ? "all" : "target";
     this.need = [...(options.need ?? [])];
     this.titleTerms = options.titleTerms ?? [];
     this.subtitleProvider = options.subtitleProvider;
@@ -983,16 +991,27 @@ export class TaskSandbox {
     if (!this.storage) {
       throw new Error("SANDBOX: no storage configured");
     }
+    // Ground truth for "what has landed" is what the TARGET drive holds. A multi-drive
+    // storage lists another drive's episodes for the same season too (they are real and
+    // get recorded as that drive's copies — issue #359), but a source drive's files are
+    // NOT landings: reading them as such made the agent mark 8 episodes obtained and
+    // finish without transferring anything, while the target stayed empty (巴西篇 S02,
+    // 2026-12-15). listTargetTree exists only on multi-drive storages; single-drive
+    // storages have nothing else to list, so they keep using listTree.
+    const targetTree = (directoryId: string): Promise<SimTreeFile[]> =>
+      this.inspectionScope === "all"
+        ? this.listTreeOf(directoryId)
+        : this.storage!.listTargetTree
+          ? this.storage!.listTargetTree({ directoryId })
+          : this.listTreeOf(directoryId);
     if (input.season !== undefined) {
       const dir = this.resolveTargetDir(input.season);
       if (!dir) {
         throw new Error(`SANDBOX: no target directory for season ${input.season}`);
       }
-      return this.listTreeOf(dir);
+      return targetTree(dir);
     }
-    const trees = await Promise.all(
-      this.allTargetDirIds().map((directoryId) => this.listTreeOf(directoryId)),
-    );
+    const trees = await Promise.all(this.allTargetDirIds().map((directoryId) => targetTree(directoryId)));
     return trees.flat();
   }
 

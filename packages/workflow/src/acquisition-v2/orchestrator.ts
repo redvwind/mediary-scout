@@ -156,6 +156,8 @@ export interface RunAcquisitionV2Request {
   titleResearch?: { web: { llmBaseURL?: string; llmApiKey?: string; timeoutMs?: number; limit?: number } };
   /** Ordered active drives for this account in unified multi-drive mode. */
   drives?: AcquisitionDriveContext[];
+  /** See RunTvAcquisitionV2Request.inspectionScope. Default "target". */
+  inspectionScope?: "target" | "all";
   /** A replace_request run (user message). See docs/superpowers/specs/2026-09-26-user-message-replace-design.md. */
   userRequest?: {
     /** Episodes the user named or that are still pending (movie: ["MOVIE"]). Added to the need. */
@@ -394,6 +396,9 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
   const sandbox = new TaskSandbox({
     provider,
     storage,
+    // Acquisition runs read only their target drive (default); patrols pass "all" so a
+    // copy genuinely living on another drive stays visible (issue #359).
+    ...(request.inspectionScope === undefined ? {} : { inspectionScope: request.inspectionScope }),
     // The agent names aliases, never urls. Two PanSou titles of one share only
     // meet here, via the registry the provider recorded them under.
     linkOf: (id) => resourceLinkKey(String(registry.get(id)?.providerPayload?.["url"] ?? "")),
@@ -948,6 +953,12 @@ function createStorageAdapter(
           }
           return null;
         },
+        ...(view.trimSeasonDir && view.quarkStorageId
+          ? {
+              trimSourceSeasonDir: async ({ seasonNumber, keep }: { seasonNumber: number; keep: number }) =>
+                view.trimSeasonDir!({ storageId: view.quarkStorageId!, seasonNumber, keep }),
+            }
+          : {}),
       }),
     });
   }

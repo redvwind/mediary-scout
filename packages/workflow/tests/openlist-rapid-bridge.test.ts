@@ -136,4 +136,33 @@ describe("createRapidBridgeFromEnv", () => {
       ).resolves.toBeNull();
     });
   });
+
+  // The other half of the cross-drive story: a Quark-branded link lands on Quark
+  // (tryLand never fires because it only runs while TARGETING 115), so a
+  // Quark-only season must be MIRRORED onto 115 afterwards. The production
+  // regression this guards: the bridge factory is what actually ships, and a
+  // missing `mirrorEpisode` there made the coordinator bail at its `?.mirrorEpisode`
+  // guard after printing `[mirror] start` — a silent, empty 115. Test mocks that
+  // supply their own mirrorEpisode never catch that; these run against the real
+  // factory.
+  describe("mirrorEpisode", () => {
+    it("is present on the production bridge (the wiring actually implements it)", () => {
+      const bridge = createRapidBridgeFromEnv(env, view());
+      expect(typeof bridge!.mirrorEpisode).toBe("function");
+    });
+
+    it("degrades to null (never throws) when OpenList is unreachable", async () => {
+      const bridge = createRapidBridgeFromEnv(
+        env,
+        view({ listTargetSeasonVideos: async () => [] }),
+      );
+      await expect(
+        bridge!.mirrorEpisode!({
+          seasonNumber: 2,
+          targetStorageId: "cs_115",
+          fileName: "巴西篇S02E01.mp4",
+        }),
+      ).resolves.toBeNull();
+    });
+  });
 });

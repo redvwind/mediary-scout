@@ -91,6 +91,8 @@ export interface RunAcquisitionV2WorkflowRequest {
   titleResearch?: { web: { llmBaseURL?: string; llmApiKey?: string; timeoutMs?: number; limit?: number } };
   /** Ordered active drives for this account in unified multi-drive mode. */
   drives?: AcquisitionDriveContext[];
+  /** See RunAcquisitionV2Request.inspectionScope. */
+  inspectionScope?: "target" | "all";
   onProgress?: (event: AgentToolEvent) => void;
 }
 
@@ -236,6 +238,7 @@ export async function runAcquisitionV2Workflow(
     ...(request.linkHistory ? { linkHistory: request.linkHistory } : {}),
     ...(request.titleResearch === undefined ? {} : { titleResearch: request.titleResearch }),
     ...(request.drives === undefined ? {} : { drives: request.drives }),
+    ...(request.inspectionScope === undefined ? {} : { inspectionScope: request.inspectionScope }),
     ...(request.onProgress ? { onProgress: request.onProgress } : {}),
     unmovedStaging,
     ...(request.stagingRecovery ? { terminalCleanup } : {}),

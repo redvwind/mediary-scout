@@ -201,8 +201,21 @@ export function parseSeedTaskId(body: unknown): string | null {
   if (!isRecord(data)) {
     return null;
   }
-  const tid = data.tid;
-  return typeof tid === "string" && tid.length > 0 ? tid : null;
+  // OpenList has returned this two ways across builds: a top-level `tid`, and an
+  // async envelope `data.task.id`. Accept both so a shape change does not look
+  // like "generate failed" (it silently did, 巴西篇 S02 field run 2026-12-16).
+  const topLevel = data.tid;
+  if (typeof topLevel === "string" && topLevel.length > 0) {
+    return topLevel;
+  }
+  const task = data.task;
+  if (isRecord(task)) {
+    const nested = task.id;
+    if (typeof nested === "string" && nested.length > 0) {
+      return nested;
+    }
+  }
+  return null;
 }
 
 /** Task states OpenList uses: 2 = done, 7 = failed; anything else = keep waiting. */
@@ -221,6 +234,22 @@ export function parseSeedTaskState(body: unknown): { state: number; error?: stri
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** The seed basename OpenList derives from a source path: the file name with its
+ *  final extension dropped. `…/巴西篇S02E01.mp4` → `巴西篇S02E01`. */
+function seedBasename(sourcePath: string): string {
+  const name = sourcePath.replace(/\/+$/, "").split("/").pop() ?? "";
+  const dot = name.lastIndexOf(".");
+  return dot > 0 ? name.slice(0, dot) : name;
+}
+
+/** URL-encode each path segment, keeping the `/` separators. */
+function encodePath(path: string): string {
+  return path
+    .split("/")
+    .map((seg) => encodeURIComponent(seg))
+    .join("/");
 }
 
 /** Pull the `.oss` seed files out of a `fs/list` body. Anything else in the
@@ -417,6 +446,7 @@ export class OpenListRapidClient {
    * `include_direct_source: true` IS NOT OPTIONAL — see the file header.
    */
   async generateSeed(sourcePath: string): Promise<SeedArtifact> {
+    const startedAt = Date.now();
     const body = await this.request("/api/fs/seed/generate", {
       paths: [sourcePath],
       format: "oss",
@@ -434,13 +464,86 @@ export class OpenListRapidClient {
     }
 
     const tid = parseSeedTaskId(body);
-    if (!tid) {
-      throw new OpenListRapidError(
-        "OPENLIST_SEED_GENERATE_FAILED: response carried neither artifacts nor a task id",
-        "api",
-      );
+    // OpenList's async task-info endpoint answers `code:404 task not found` (which
+    // `request()` turns into a thrown error) even while — and after — the seed is
+    // being written to the work dir. So a task poll is a hint, never the source of
+    // truth. The `.oss` file on disk is. Always fall back to reading it.
+    const baseName = seedBasename(sourcePath);
+    if (tid) {
+      try {
+        return await this.awaitSeedTask(tid);
+      } catch (e) {
+        // Only the ambiguous "task not found" (OpenList answers the async task
+        // endpoint with code:404 even after the seed is written) is worth a disk
+        // fallback. A DEFINITIVE failure (state 7 / auth / poll-ceiling timeout)
+        // is surfaced as-is — falling back there would hang for the whole ceiling
+        // and mask a real error.
+        const message = String((e as Error)?.message ?? e);
+        if (!/task not found/i.test(message)) {
+          throw e;
+        }
+      }
     }
-    return this.awaitSeedTask(tid);
+    return this.awaitSeedOnDisk(baseName, startedAt);
+  }
+
+  /** Poll the seed work dir for `<basename>.oss` (written by an async generate)
+   *  and read it. OpenList names the seed after the source FILE's basename with
+   *  the media extension dropped (`巴西篇S02E01.mp4` → `巴西篇S02E01.oss`). */
+  private async awaitSeedOnDisk(baseName: string, notBeforeMs: number): Promise<SeedArtifact> {
+    const fileName = `${baseName}.oss`;
+    const startedAt = Date.now();
+    while (Date.now() - startedAt < this.pollCeilingMs) {
+      await this.sleep(this.pollIntervalMs);
+      try {
+        const body = await this.request("/api/fs/list", {
+          path: this.seedWorkDir,
+          page: 1,
+          per_page: 500,
+          refresh: true,
+        });
+        const entry = listSeedEntries(body).find(
+          (e) => e.name === fileName && e.modifiedMs >= notBeforeMs - 1000,
+        );
+        if (!entry) {
+          continue;
+        }
+        const seedData = await this.downloadSeed(fileName);
+        if (seedData) {
+          return { seedData, fileName };
+        }
+      } catch {
+        // keep polling until the ceiling
+      }
+    }
+    throw new OpenListRapidError(
+      `OPENLIST_SEED_GENERATE_FAILED: ${fileName} never appeared in ${this.seedWorkDir}`,
+      "timeout",
+    );
+  }
+
+  /** Read a `.oss` from the seed work dir as base64 (the shape rapid_upload wants). */
+  private async downloadSeed(fileName: string): Promise<string | null> {
+    const path = `${this.seedWorkDir.replace(/\/+$/, "")}/${fileName}`;
+    const url = `${this.baseUrl}/d${encodePath(path)}`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    try {
+      const response = await this.fetchImpl(url, {
+        method: "GET",
+        headers: { Authorization: this.options.token },
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        return null;
+      }
+      const buf = Buffer.from(await response.arrayBuffer());
+      return buf.length === 0 ? null : buf.toString("base64");
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /** Poll an async seed-generation task until it finishes or the ceiling elapses. */

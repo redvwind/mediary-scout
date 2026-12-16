@@ -77,6 +77,18 @@ export interface RunTvAcquisitionV2Request {
   titleResearch?: RunAcquisitionV2WorkflowRequest["titleResearch"];
   /** Ordered active drives for this account in unified multi-drive mode. */
   drives?: AcquisitionDriveContext[];
+  /** What `inspectTargetDir` may report as the target's contents.
+   *
+   *  "target" (default): only the drive this run lands on. An ACQUISITION run must see
+   *  its own target's files — reading a source drive's copies as already-landed ones
+   *  made the agent mark 8 episodes obtained and finish without transferring anything
+   *  (巴西篇 S02, 2026-12-15: 115 empty, Quark held the same 8, run reported "all 8
+   *  obtained", 115 stayed empty).
+   *
+   *  "all": every connected drive. A PATROL (type3) is read-only by design: an episode
+   *  genuinely sitting on another drive must stay visible so it is recorded as THAT
+   *  drive's copy instead of re-reporting as new every day (issue #359). */
+  inspectionScope?: "target" | "all";
   /** Persisted proof that this season's 追完 was already published on a drive. */
   completionAlreadyNotified?: boolean;
   /** Automatic post-run subtitle sweep. Undefined = no sweep (the default).
@@ -146,6 +158,7 @@ export async function runTvAcquisitionV2(request: RunTvAcquisitionV2Request): Pr
     ...(request.stagingRecovery ? { stagingRecovery: request.stagingRecovery } : {}),
     ...(request.titleResearch === undefined ? {} : { titleResearch: request.titleResearch }),
     ...(request.drives === undefined ? {} : { drives: request.drives }),
+    ...(request.inspectionScope === undefined ? {} : { inspectionScope: request.inspectionScope }),
     ...(request.onProgress ? { onProgress: request.onProgress } : {}),
   });
 

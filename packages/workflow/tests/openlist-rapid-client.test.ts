@@ -114,6 +114,15 @@ describe("parseSeedTaskId / parseSeedTaskState", () => {
     expect(parseSeedTaskId({ data: {} })).toBeNull();
   });
 
+  it("reads the async envelope's task.id (the shape that silently broke 巴西篇 S02)", () => {
+    // Real response: {"data":{"async":true,"task":{"id":"-Lp4dVL0..."}}}. Before
+    // this was recognised, generateSeed threw "carried neither artifacts nor a
+    // task id" and the whole mirror no-op'd while the seed landed fine on disk.
+    expect(parseSeedTaskId({ data: { async: true, task: { id: "t-1" } } })).toBe("t-1");
+    expect(parseSeedTaskId({ data: { task: {} } })).toBeNull();
+    expect(parseSeedTaskId({ data: { task: { id: "" } } })).toBeNull();
+  });
+
   it("reads state 2 (done) and 7 (failed)", () => {
     expect(parseSeedTaskState({ data: { state: 2 } })).toEqual({ state: 2, error: undefined });
     expect(parseSeedTaskState({ data: { state: 7, error: "boom" } })).toEqual({
@@ -264,6 +273,32 @@ describe("OpenListRapidClient", () => {
     });
     const client = new OpenListRapidClient({ ...baseOptions, fetchImpl });
     await expect(client.generateSeed("/QuarkCookies/a.mkv")).rejects.toThrow(/read failed/);
+  });
+
+  it("falls back to the .oss on disk when the async task answers 'task not found'", async () => {
+    // OpenList writes the seed to the work dir but the task-info endpoint answers
+    // code:404 "task not found" — the 巴西篇 S02 field failure. generateSeed must
+    // read <basename>.oss rather than give up.
+    const nowIso = new Date().toISOString();
+    const { fetchImpl } = fakeFetch((path) => {
+      if (path.endsWith("/seed/generate")) {
+        return { json: { code: 200, data: { async: true, task: { id: "t1" } } } };
+      }
+      if (path.endsWith("/task/seed_generate/info")) {
+        return { json: { code: 404, message: "task not found" } };
+      }
+      if (path.endsWith("/api/fs/list")) {
+        return {
+          json: { code: 200, data: { content: [{ name: "a.oss", size: 10, is_dir: false, modified: nowIso }] } },
+        };
+      }
+      // GET /d/... → the raw seed bytes
+      return { json: "SEEDDATA" };
+    });
+    const client = new OpenListRapidClient({ ...baseOptions, fetchImpl });
+    const artifact = await client.generateSeed("/QuarkCookies/a.mkv");
+    expect(artifact.fileName).toBe("a.oss");
+    expect(artifact.seedData.length).toBeGreaterThan(0);
   });
 
   it("maps 401 to an auth error", async () => {
