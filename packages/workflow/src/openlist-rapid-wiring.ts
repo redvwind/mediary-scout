@@ -208,6 +208,23 @@ function sameEpisode(a: string | null, b: string | null): boolean {
   return ea !== null && ea === eb;
 }
 
+/** The mount-relative show + season directory both drives mirror.
+ *  `TV|Anime|Movies/<show>` with a trailing `/Season NN` for non-movie
+ *  categories (movies keep a single flat directory). Shared by `tryLand` and
+ *  `mirrorEpisode` so the two never drift on the layout they ask OpenList to
+ *  hash-land into. */
+function showSeasonRelativeDir(
+  view: Pick<RapidBridgeDriveView, "categoryKey" | "showDirectoryName">,
+  seasonNumber: number,
+): { showPath: string; seasonSegment: string } {
+  const category =
+    view.categoryKey === "movies" ? "Movies" : view.categoryKey === "anime" ? "Anime" : "TV";
+  const showPath = `${category}/${view.showDirectoryName}`;
+  const seasonSegment =
+    view.categoryKey === "movies" ? "" : `/Season ${String(seasonNumber).padStart(2, "0")}`;
+  return { showPath, seasonSegment };
+}
+
 /**
  * Build the Quark → 115 秒传 bridge, or `null` when the capability is off.
  *
@@ -279,9 +296,7 @@ export function createRapidBridgeFromEnv(
         }
 
         // Both sides mirror Scout's own layout, so the relative path is derivable.
-        const showPath = `${view.categoryKey === "movies" ? "Movies" : view.categoryKey === "anime" ? "Anime" : "TV"}/${view.showDirectoryName}`;
-        const seasonSegment =
-          view.categoryKey === "movies" ? "" : `/Season ${String(input.seasonNumber).padStart(2, "0")}`;
+        const { showPath, seasonSegment } = showSeasonRelativeDir(view, input.seasonNumber);
         const relativeDirectory = `${showPath}${seasonSegment}`;
 
         const outcome = await client.rapidTransfer({
@@ -310,6 +325,53 @@ export function createRapidBridgeFromEnv(
         return landed;
       } catch {
         return false;
+      }
+    },
+    async mirrorEpisode(input) {
+      // `tryLand` only fires while TARGETING 115, which never happens for a
+      // Quark-branded share link — so a Quark-only season lands entirely on
+      // Quark and 115 stays empty. This is the other half: the episode has
+      // ALREADY landed on Quark (it is in the source season dir); ask OpenList
+      // to hash-land that exact file into 115's mirrored season dir, then
+      // confirm it appears. Best-effort: any doubt returns null so the caller
+      // keeps the valid source copy and never treats a miss as a hard error.
+      try {
+        const { showPath, seasonSegment } = showSeasonRelativeDir(view, input.seasonNumber);
+        const relativeDirectory = `${showPath}${seasonSegment}`;
+        const sourceRelative = `${relativeDirectory}/${input.fileName}`;
+
+        const outcome = await client.rapidTransfer({
+          quarkFilePath: { relativePath: sourceRelative },
+          targetDirectory: { relativePath: relativeDirectory },
+        });
+        if (!outcome.ok) {
+          console.error(`[mirror] rapid miss ${input.fileName}: method=${outcome.method} err=${outcome.error ?? ""}`);
+          return null;
+        }
+
+        // Confirm the landing rather than trust the API alone: OpenList reports a
+        // fresh upload with no `results` entry, so the destination listing is the
+        // only authoritative check.
+        const after = await view.listTargetSeasonVideos(input.seasonNumber).catch(() => []);
+        const landed = after.some((v) => v.name === input.fileName);
+        if (!landed) {
+          console.error(`[mirror] confirm-fail ${input.fileName}: not in target listing (after ${after.length})`);
+        }
+
+        // Opportunistic seed cleanup, same rationale as `tryLand`.
+        if (landed) {
+          await client
+            .sweepSeedArtifacts({
+              maxAgeMs: SEED_MAX_AGE_MS,
+              maxTotalBytes: SEED_MAX_TOTAL_BYTES,
+            })
+            .catch(() => ({ deleted: [], freedBytes: 0 }));
+        }
+
+        return landed ? { landedNames: [input.fileName] } : null;
+      } catch (e) {
+        console.error(`[mirror] mirrorEpisode error ${input.fileName}: ${String((e as Error)?.message ?? e).slice(0, 240)}`);
+        return null;
       }
     },
   };

@@ -114,6 +114,15 @@ describe("parseSeedTaskId / parseSeedTaskState", () => {
     expect(parseSeedTaskId({ data: {} })).toBeNull();
   });
 
+  it("reads the async envelope's task.id (the shape that silently broke 巴西篇 S02)", () => {
+    // Real response: {"data":{"async":true,"task":{"id":"-Lp4dVL0..."}}}. Before
+    // this was recognised, generateSeed threw "carried neither artifacts nor a
+    // task id" and the whole mirror no-op'd while the seed landed fine on disk.
+    expect(parseSeedTaskId({ data: { async: true, task: { id: "t-1" } } })).toBe("t-1");
+    expect(parseSeedTaskId({ data: { task: {} } })).toBeNull();
+    expect(parseSeedTaskId({ data: { task: { id: "" } } })).toBeNull();
+  });
+
   it("reads state 2 (done) and 7 (failed)", () => {
     expect(parseSeedTaskState({ data: { state: 2 } })).toEqual({ state: 2, error: undefined });
     expect(parseSeedTaskState({ data: { state: 7, error: "boom" } })).toEqual({

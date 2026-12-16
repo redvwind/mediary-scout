@@ -776,12 +776,11 @@ export class MultiDriveStorageV2 implements StorageV2 {
     const sourceSeasonDir = this.seasonDirIdFor(input.landedStorageId, input.seasonNumber);
     console.error(`[mirror] sourceSeasonDir=${sourceSeasonDir}`);
     if (!sourceSeasonDir) return;
-    let names = new Map<string, string>();
+    let sourceVideos: VerifiedFile[] = [];
     try {
       const source = this.states.get(input.landedStorageId)!;
-      const videos = await source.drive.storage.listVideoFiles(sourceSeasonDir);
-      names = new Map(videos.map((v) => [v.id, v.name]));
-      console.error(`[mirror] source videos=${videos.length} names=${[...names.values()].slice(0, 3).join(",")}`);
+      sourceVideos = await source.drive.storage.listVideoFiles(sourceSeasonDir);
+      console.error(`[mirror] source videos=${sourceVideos.length} names=${sourceVideos.slice(0, 3).map((v) => v.name).join(",")}`);
     } catch (e) {
       console.error(`[mirror] source listing failed: ${String(e).slice(0, 200)}`);
       return;
@@ -808,19 +807,38 @@ export class MultiDriveStorageV2 implements StorageV2 {
     });
     this.dirToDrive.set(targetSeasonDir, { storageId: primary.drive.storageId, realDirId: targetSeasonDir });
 
-    let missing = 0;
-    for (const raw of input.landed) {
-      const fileName = names.get(raw) ?? names.get(this.unscopedId(raw).rawId);
-      if (!fileName) { missing += 1; continue; }
+    // Select what to mirror by EPISODE, not by id: the landed ids come from the
+    // move (staging→season) and do not share an id space with the season-dir
+    // listing, so an id→name map silently misses everything (the field bug:
+    // `[mirror] start` then nothing). Listing both season dirs and mirroring the
+    // source episodes 115 does not yet hold is exactly `tryLand`'s proven logic
+    // and is id-space independent.
+    let targetVideos: VerifiedFile[] = [];
+    try {
+      targetVideos = await primary.drive.storage.listVideoFiles(targetSeasonDir);
+    } catch {
+      targetVideos = [];
+    }
+    const held = new Set(
+      targetVideos.map((v) => v.episodeCode).filter((c): c is string => typeof c === "string"),
+    );
+    // The source dir is the season dir this move just populated, so every video
+    // in it belongs to `input.seasonNumber`. Mirror the episodes 115 does not yet
+    // hold; an already-present episode is skipped (no duplicate, no wasteful call).
+    const candidates = sourceVideos.filter((v) => !v.episodeCode || !held.has(v.episodeCode));
+    console.error(
+      `[mirror] candidates=${candidates.length} held=${held.size} names=${candidates.slice(0, 3).map((v) => v.name).join(",")}`,
+    );
+    for (const v of candidates) {
       try {
         const out = await this.rapidBridge.mirrorEpisode({
           seasonNumber: input.seasonNumber,
           targetStorageId: primary.drive.storageId,
-          fileName,
+          fileName: v.name,
         });
-        console.error(`[mirror] landed ${fileName} -> ${JSON.stringify(out)}`);
+        console.error(`[mirror] landed ${v.name} -> ${JSON.stringify(out)}`);
       } catch (e) {
-        console.error(`[mirror] failed ${fileName}: ${String(e).slice(0, 200)}`);
+        console.error(`[mirror] failed ${v.name}: ${String(e).slice(0, 200)}`);
         // best-effort: a miss leaves the (valid) source copy in place
       }
     }
