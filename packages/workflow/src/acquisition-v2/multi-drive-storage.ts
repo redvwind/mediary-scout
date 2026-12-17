@@ -28,6 +28,42 @@ export function parseMultiDriveSeasonHandle(directoryId: string): number | null 
   return m ? Number(m[1]) : null;
 }
 
+/** One source file per episode for mirroring.
+ *
+ *  A season dir can hold duplicate copies of the same episode — the Quark share
+ *  often lands `E01.mp4` and `E01 (1).mp4` side by side (the field run had eight
+ *  such variants). Mirroring both burns a seed run each and may attempt the
+ *  duplicate first, so collapse to one candidate per `episodeCode`, preferring
+ *  the clean name (no ` (n)` suffix) and otherwise the shorter one. Files with no
+ *  episode code are kept as-is (they are not comparable, never dropped).
+ */
+function dedupeByEpisodeCode<T extends { name: string; episodeCode?: string | null }>(
+  files: T[],
+): T[] {
+  const coded = new Map<string, T>();
+  const uncoded: T[] = [];
+  for (const file of files) {
+    if (!file.episodeCode) {
+      uncoded.push(file);
+      continue;
+    }
+    const prev = coded.get(file.episodeCode);
+    if (!prev || preferMirrorCopy(file, prev)) {
+      coded.set(file.episodeCode, file);
+    }
+  }
+  return [...uncoded, ...coded.values()];
+}
+
+/** True when `a` is the better copy to mirror than `b` (see dedupeByEpisodeCode). */
+function preferMirrorCopy(a: { name: string }, b: { name: string }): boolean {
+  const variant = /\((\d+)\)\.[^.]+$/;
+  const aVariant = variant.test(a.name);
+  const bVariant = variant.test(b.name);
+  if (aVariant !== bVariant) return !aVariant;
+  return a.name.length < b.name.length;
+}
+
 const MAGNET_CAPABLE_PROVIDERS = new Set(["pan115", "guangya", "pan123"]);
 
 export interface MultiDriveTargetSpec {
@@ -825,7 +861,9 @@ export class MultiDriveStorageV2 implements StorageV2 {
     // The source dir is the season dir this move just populated, so every video
     // in it belongs to `input.seasonNumber`. Mirror the episodes 115 does not yet
     // hold; an already-present episode is skipped (no duplicate, no wasteful call).
-    const candidates = sourceVideos.filter((v) => !v.episodeCode || !held.has(v.episodeCode));
+    const candidates = dedupeByEpisodeCode(
+      sourceVideos.filter((v) => !v.episodeCode || !held.has(v.episodeCode)),
+    );
     console.error(
       `[mirror] candidates=${candidates.length} held=${held.size} names=${candidates.slice(0, 3).map((v) => v.name).join(",")}`,
     );

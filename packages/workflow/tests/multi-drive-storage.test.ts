@@ -618,6 +618,72 @@ describe("MultiDriveStorageV2 — a source drive's files must not pass as the ta
     expect(on115.map((f) => f.name)).toEqual(["S02E01.mp4"]);
   });
 
+  it("mirrors one copy per episode when the source season dir holds (1) variants", async () => {
+    // A Quark share can land `E01.mp4` and `E01 (1).mp4` side by side. Mirroring
+    // both wastes a seed run and may attempt the duplicate first, so the dedupe
+    // keeps the clean name and mirrors each episode exactly once.
+    const sim115 = new Storage115Simulator({ packs: {} });
+    const simQuark = new Storage115Simulator({
+      packs: {
+        dup: {
+          files: [
+            { path: "巴西篇S02E01.mp4", sizeBytes: 1500 },
+            { path: "巴西篇S02E01 (1).mp4", sizeBytes: 1500 },
+          ],
+        },
+      },
+    });
+
+    const drive115 = makeDrive({ storageId: "cs_115", provider: "pan115", label: "115", sim: sim115 });
+    const driveQuark = makeDrive({ storageId: "cs_quark", provider: "quark", label: "夸克", sim: simQuark });
+    const qShow = await simQuark.createDirectory({ name: "巴西篇 (2021) {tmdb-128251}", parentId: "root" });
+    const qS2 = await simQuark.createDirectory({ name: "Season 02", parentId: qShow });
+    driveQuark.storage.listChildDirectories = async (parentId) => {
+      if (parentId === "root") return [{ id: qShow, name: "巴西篇 (2021) {tmdb-128251}" }];
+      if (parentId === qShow) return [{ id: qS2, name: "Season 02" }];
+      return [];
+    };
+
+    const mirrored: string[] = [];
+    const coordinator = new MultiDriveStorageV2({
+      drives: [drive115, driveQuark],
+      primaryStorageId: "cs_115",
+      target: {
+        kind: "tv",
+        categoryKey: "tv",
+        title: "巴西篇",
+        year: 2021,
+        tmdbId: 128251,
+        seasons: [2],
+        workflowRunId: "run_dedupe",
+      },
+      buildDriveAdapter: (d) => (d.storageId === "cs_115" ? sim115 : simQuark),
+      resolveCandidate: () => ({ url: "https://pan.quark.cn/s/abcdef123456" }),
+      rapidBridge: {
+        tryLand: async () => false,
+        ensureTargetDirs: async () => {
+          const show = await sim115.createDirectory({ name: "巴西篇 (2021) {tmdb-128251}", parentId: "root" });
+          return sim115.createDirectory({ name: "Season 02", parentId: show });
+        },
+        mirrorEpisode: async ({ fileName }) => {
+          mirrored.push(fileName);
+          return { landedNames: [fileName] };
+        },
+      },
+    });
+
+    const attempt = await coordinator.transferCandidate({
+      candidateId: "dup",
+      intoDirectoryId: MULTI_DRIVE_STAGING_HANDLE,
+    });
+    await coordinator.moveFiles({
+      fileIds: attempt.materializedFileIds,
+      targetDirectoryId: multiDriveSeasonHandle(2),
+    });
+
+    expect(mirrored).toEqual(["巴西篇S02E01.mp4"]);
+  });
+
   it("does not mirror when the home drive is not 115 (a Quark landing stays a Quark landing)", async () => {
     const simQuark = new Storage115Simulator({
       packs: { quark_candidate: { files: [{ path: "S02E01.mp4", sizeBytes: 1500 }] } },
