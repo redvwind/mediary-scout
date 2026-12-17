@@ -4,6 +4,7 @@ import {
   episodeCodesAgree,
   matchAnyTitle,
   parseSrtCues,
+  parseSubtitleCues,
   seasonNumberFromName,
   verifySubtitleAgainstTarget,
   yearFromName,
@@ -260,5 +261,83 @@ describe("Chinese-named captions (第N集) — real-world regression", () => {
       fileName: "万物生灵 第1集.srt",
     });
     expect(result.findings.map((f) => f.code)).toContain("SUBTITLE_EPISODE_MISMATCH");
+  });
+});
+
+describe("ASS parsing", () => {
+  function ass(lines: string[]): string {
+    return [
+      "[Script Info]",
+      "ScriptType: v4.00+",
+      "PlayResX: 1920",
+      "PlayResY: 1080",
+      "",
+      "[V4+ Styles]",
+      "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+      "Style: ZH,思源黑体,70,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,3,0,2,30,30,55,1",
+      "",
+      "[Events]",
+      "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+      ...lines,
+    ].join("\n");
+  }
+
+  function goodAssLines(count = 60): string[] {
+    const out: string[] = [];
+    for (let i = 0; i < count; i += 1) {
+      const s = 10 + i * 40;
+      out.push(
+        `Dialogue: 0,0:${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}.00,0:${String(
+          Math.floor((s + 5) / 60),
+        ).padStart(2, "0")}:${String((s + 5) % 60).padStart(2, "0")}.00,ZH,,0,0,0,,这是第 ${i + 1} 条测试字幕，内容足够长。`,
+      );
+    }
+    return out;
+  }
+
+  it("parses Dialogue cues (previously counted as zero)", () => {
+    const doc = parseSubtitleCues(ass(goodAssLines()));
+    expect(doc.cues).toHaveLength(60);
+    expect(doc.cues[0]!.startMs).toBe(10_000);
+    expect(doc.cues[0]!.endMs).toBe(15_000);
+    expect(doc.cjkRatio).toBeGreaterThan(0.5);
+  });
+
+  it("strips ASS override tags and turns \\N into a line break", () => {
+    const doc = parseSubtitleCues(
+      ass([
+        "Dialogue: 0,0:00:01.00,0:00:04.00,ZH,,0,0,0,,{\\pos(960,980)}你好\\N世界，带逗号的文本",
+      ]),
+    );
+    expect(doc.cues).toHaveLength(1);
+    expect(doc.cues[0]!.text).toBe("你好\n世界，带逗号的文本");
+  });
+
+  it("does not let commas inside the Text field split the cue", () => {
+    const doc = parseSubtitleCues(
+      ass(["Dialogue: 0,0:00:01.00,0:00:04.00,ZH,,0,0,0,,一,二,三,四,五"]),
+    );
+    expect(doc.cues).toHaveLength(1);
+    expect(doc.cues[0]!.text).toBe("一,二,三,四,五");
+  });
+
+  it("flags a single cue whose end precedes its start", () => {
+    const doc = parseSubtitleCues(ass(["Dialogue: 0,0:00:05.00,0:00:01.00,ZH,,0,0,0,,倒置"]));
+    expect(doc.timelineIssues.length).toBeGreaterThan(0);
+  });
+
+  it("does NOT flag cues that are merely listed out of playback order", () => {
+    // Real subf2m file: a sign at 31:19 is authored FIRST, then the dialogue from
+    // 02:27 onward. ASS authoring order is not playback order — treating it as an
+    // error rejected every genuine ASS file (574 false hits out of 580 cues).
+    const doc = parseSubtitleCues(
+      ass([
+        "Dialogue: 0,0:31:19.50,0:31:21.17,ZH,,0,0,0,,罗伯特迈克尔温特斯 英国公民",
+        "Dialogue: 0,0:02:27.31,0:02:30.56,ZH,,0,0,0,,韦斯特艾克斯",
+        "Dialogue: 0,0:12:35.04,0:12:37.13,ZH,,0,0,0,,根据米克·赫伦的著作改编",
+      ]),
+    );
+    expect(doc.cues).toHaveLength(3);
+    expect(doc.timelineIssues).toEqual([]);
   });
 });

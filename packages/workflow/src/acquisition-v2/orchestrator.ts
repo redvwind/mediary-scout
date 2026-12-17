@@ -37,7 +37,8 @@ import {
 import { budgetSoftThreshold } from "./agent-loop-guards.js";
 import { TaskSandbox } from "./sandbox.js";
 import { JANITOR_LIST_DEPTH } from "../staging-depth.js";
-import { AssrtSubtitleProvider, type AssrtProviderPort } from "../subtitle-provider.js";
+import type { AssrtProviderPort } from "../subtitle-provider.js";
+import { createMultiSourceSubtitleProvider, subf2mEnabledFromEnv } from "../subtitle-sources.js";
 import type { LocalSubtitleLandingPort } from "../local-subtitles.js";
 import { JevPrefilterProvider } from "../jev-prefilter-provider.js";
 import type { JevJudge, JevJudgeTarget } from "../jev-judge.js";
@@ -106,8 +107,12 @@ export interface RunAcquisitionV2Request {
    *  subtitle flow (the agent never sees those tools). */
   assrtToken?: string;
   /** Injectable assrt provider (tests pass a spy). When absent, the orchestrator
-   *  builds a real AssrtSubtitleProvider from assrtToken. */
+   *  builds a real provider from assrtToken (and any other enabled source). */
   assrtProvider?: AssrtProviderPort;
+  /** Additional subtitle sources beyond assrt. subf2m needs no token, so
+   *  `subf2m: true` alone is enough to run the subtitle flow. Absent/false =
+   *  assrt-only, byte-identical to before. */
+  subtitleSources?: { subf2m?: boolean };
   /** Local persistent-volume subtitle landing port (shared across all 6 drives). */
   localSubtitlePort?: LocalSubtitleLandingPort;
   /** Optional Jev candidate prefilter. When present, request.provider is wrapped so
@@ -636,19 +641,34 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
   // because subtitles download straight into the server's local persistent volume
   // with zero cloud drive API calls or offline quota consumption.
   const origins = request.originCountries ?? [];
+  // Any configured source arms the flow: assrt needs a token, subf2m needs none.
+  // Built BEFORE the gate so "only subf2m configured" (no assrt token) works.
+  // Explicit argument wins; otherwise the deployment env decides (see
+  // subf2mEnabledFromEnv). A test passing `subtitleSources: {}` explicitly
+  // disables subf2m even when the env has it on.
+  const subf2mOn = request.subtitleSources === undefined
+    ? subf2mEnabledFromEnv()
+    : request.subtitleSources.subf2m === true;
+  const subtitleProvider: AssrtProviderPort | undefined =
+    request.assrtProvider ??
+    createMultiSourceSubtitleProvider({
+      ...(request.assrtToken === undefined ? {} : { assrtToken: request.assrtToken }),
+      ...(subf2mOn ? { subf2m: true } : {}),
+    });
+  // Gate keeps its historical rule: a token (or the env-only subf2m source) must
+  // be configured. An injected test provider alone does not arm the flow.
+  const hasAssrtToken = Boolean(request.assrtToken && request.assrtToken.trim());
   const subtitleActive =
     !request.stagingRecovery &&
-    request.assrtToken !== undefined &&
-    request.assrtToken.trim() !== "" &&
+    (hasAssrtToken || subf2mOn) &&
+    subtitleProvider !== undefined &&
     origins.length > 0 &&
     origins.every((c) => c !== "CN") &&
     Boolean(request.localSubtitlePort);
   let subtitleCandidateCount: number | undefined;
   if (subtitleActive) {
-    const subtitleProvider: AssrtProviderPort =
-      request.assrtProvider ?? new AssrtSubtitleProvider({ token: request.assrtToken! });
     try {
-      await sandbox.primeSubtitleSnapshot(request.target.title, subtitleProvider);
+      await sandbox.primeSubtitleSnapshot(request.target.title, subtitleProvider!);
       // Feed the prompt pointer line (the 活期文档 twin of prefetchedCandidateCount).
       subtitleCandidateCount = sandbox.viewSubtitleSnapshot().candidateCount;
     } catch {

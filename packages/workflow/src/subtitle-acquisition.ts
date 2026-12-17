@@ -20,13 +20,14 @@ import type { AssrtCandidate, AssrtSubtitleFile } from "./subtitle-provider.js";
 import {
   episodeCodesAgree,
   episodeCodeFromName,
-  parseSrtCues,
+  parseSubtitleCues,
   seasonNumberFromName,
   verifySubtitleAgainstTarget,
   type SubtitleTargetFacts,
   type SubtitleVerificationResult,
 } from "./subtitle-verifier.js";
 import { isPgsSubtitle, parsePgsStructure, verifyPgsStructure } from "./pgs-verifier.js";
+import { extractSubtitlesFromZip } from "./local-subtitles.js";
 
 /** Text subtitles are fetched whole and parsed, so keep this modest. */
 const MAX_VERIFY_BYTES = 4 * 1024 * 1024;
@@ -164,11 +165,31 @@ export async function acquireSubtitlesForTarget(
       continue;
     }
 
-    // Verification needs the bytes of ONE representative file. A zip is not
-    // worth unpacking here — the ingest path handles archives, and guessing
-    // which member to inspect would reintroduce the fuzzy matching this whole
-    // module exists to avoid.
-    const probe = pickProbeFile(files);
+    // Verification needs the bytes of ONE representative file. Direct subtitle
+    // files are probed as-is; a whole-package `.zip` (subf2m's only shape) is
+    // unpacked first, because refusing every archive would make a zip-only
+    // source unusable no matter how good its captions are.
+    let probe = pickProbeFile(files);
+    let archiveBytes: Buffer | null = null;
+    if (!probe) {
+      const zip = files.find((file) => /\.zip$/i.test(file.filename.trim()));
+      if (zip) {
+        const unpacked = await probeArchive(zip, ports, input.targetEpisodeCode);
+        if (unpacked) {
+          probe = unpacked.probe;
+          archiveBytes = unpacked.bytes;
+        } else {
+          considered.push({
+            candidateId: candidate.id,
+            title: candidate.title,
+            lang: candidate.lang,
+            verdict: "error",
+            findings: [{ code: "SUBTITLE_PROBE_ARCHIVE_FAILED", detail: "压缩包下载或解压失败" }],
+          });
+          continue;
+        }
+      }
+    }
     if (!probe) {
       considered.push({
         candidateId: candidate.id,
@@ -182,7 +203,7 @@ export async function acquireSubtitlesForTarget(
 
     let verification: SubtitleVerificationResult;
     try {
-      const bytes = await ports.fetchBytes(probe.url);
+      const bytes = archiveBytes ?? (await ports.fetchBytes(probe.url));
       const sizeCeiling = isPgsSubtitle(probe.filename) ? MAX_VERIFY_BYTES_PGS : MAX_VERIFY_BYTES;
       if (bytes.byteLength > sizeCeiling) {
         considered.push({
@@ -201,7 +222,7 @@ export async function acquireSubtitlesForTarget(
         const pgs = verifyPgsStructure(parsePgsStructure(bytes));
         verification = { verdict: pgs.verdict, findings: pgs.findings };
       } else {
-        const document = parseSrtCues(decodeSubtitleText(bytes));
+        const document = parseSubtitleCues(decodeSubtitleText(bytes));
         verification = verifySubtitleAgainstTarget({
           document,
           target: input.target,
@@ -319,6 +340,59 @@ function dedupeById(candidates: readonly AssrtCandidate[]): AssrtCandidate[] {
     out.push(candidate);
   }
   return out;
+}
+
+/** Download a whole-package `.zip` and pick ONE member to verify.
+ *
+ *  Why not verify the archive as a black box: every text rule (cue count, CJK
+ *  ratio, timeline) and the episode identity gate read a FILE NAME + its bytes.
+ *  A zip has neither at the top level, so we open it and pick the member that
+ *  names the target episode; a pack whose members all name a different episode
+ *  is rejected here (returns null) rather than silently landing wrong captions.
+ *
+ *  Returns null on any failure — download error, bad archive, no usable member.
+ *  The archive's own bytes are kept in memory so the probe does not fetch twice. */
+async function probeArchive(
+  zip: AssrtSubtitleFile,
+  ports: SubtitleAcquisitionPorts,
+  targetEpisodeCode?: string,
+): Promise<{ probe: AssrtSubtitleFile; bytes: Buffer } | null> {
+  let archive: Buffer;
+  try {
+    archive = await ports.fetchBytes(zip.url);
+  } catch {
+    return null;
+  }
+  let members: ReturnType<typeof extractSubtitlesFromZip>;
+  try {
+    members = extractSubtitlesFromZip(archive);
+  } catch {
+    return null;
+  }
+  if (members.length === 0) return null;
+
+  // Prefer a member that names the target episode; otherwise take the first
+  // text member and let the existing verifier + identity gate judge it.
+  const text = members.filter((m) => /\.(srt|ass|ssa|vtt|sup)$/i.test(m.fileName));
+  const candidates = text.length > 0 ? text : members;
+  let chosen = candidates.find((m) => {
+    if (!targetEpisodeCode) return false;
+    const marker = episodeCodeFromName(m.fileName);
+    return marker !== null && episodeCodesAgree(marker, targetEpisodeCode);
+  });
+  // A pack that names episodes but none of them is ours must not be probed with
+  // a foreign member: the identity gate would reject it anyway, but failing here
+  // avoids the misleading "verification passed" trail.
+  if (!chosen && targetEpisodeCode) {
+    const namesAnyEpisode = candidates.some((m) => episodeCodeFromName(m.fileName) !== null);
+    if (namesAnyEpisode) return null;
+  }
+  chosen = chosen ?? candidates[0];
+  if (!chosen) return null;
+  return {
+    probe: { filename: chosen.fileName, url: zip.url },
+    bytes: chosen.data,
+  };
 }
 
 function pickProbeFile(files: readonly AssrtSubtitleFile[]): AssrtSubtitleFile | null {

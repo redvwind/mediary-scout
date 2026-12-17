@@ -145,11 +145,13 @@ describe("acquireSubtitlesForTarget", () => {
   });
 
   it("skips an archive-only package it cannot probe", async () => {
+    // A .zip is now unpacked and probed (see subtitle-acquisition-zip.test.ts);
+    // .rar/7z still have no extractor, so they remain unprobeable.
     const ingest = vi.fn(async () => ({ status: "landed", landedCount: 1 }));
     const outcome = await acquireSubtitlesForTarget(
       ports({
         search: async () => [candidate()],
-        detail: async () => [{ filename: "bundle.zip", url: "https://example.test/b.zip" }],
+        detail: async () => [{ filename: "bundle.rar", url: "https://example.test/b.rar" }],
         ingest,
       }),
       target,

@@ -252,6 +252,140 @@ export function verifySubtitleAgainstTarget(input: SubtitleVerificationInput): S
  * ------------------------------------------------------------------ */
 
 /**
+ * Parse a subtitle payload into cues, dispatching on what the text actually is.
+ *
+ * Needed because the verifier's rules (cue count, CJK ratio, timeline) only exist
+ * for the cue shape: an `.ass`/`.ssa` payload fed to the SRT parser parses to ZERO
+ * cues and is then rejected as a "stub". That silently made every ASS-only source
+ * unusable — subf2m's Chinese captions are ALL `.ass`, and ASSRT packages mix both.
+ * Format is detected from the content (not the file name) so a mislabeled file
+ * still verifies correctly.
+ */
+export function parseSubtitleCues(text: string): SubtitleDocument {
+  const head = text.slice(0, 4_000);
+  if (/^\s*\[Script Info\]/im.test(head) || /^\s*Dialogue:/im.test(text)) {
+    return parseAssCues(text);
+  }
+  return parseSrtCues(text);
+}
+
+/**
+ * Parse an ASS/SSA payload into cues.
+ *
+ * Only `[Events]` `Dialogue:` lines carry timing. The format line defines the
+ * field order, and `Text` is ALWAYS last (it may itself contain commas), so the
+ * split is bounded rather than free. Timestamps are `H:MM:SS.cc` — centiseconds,
+ * two digits, per the ASS spec (a value like `.123` appears in broken files, so
+ * the fraction is read by length instead of assuming two digits).
+ */
+export function parseAssCues(text: string): SubtitleDocument {
+  const normalized = text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+  const lines = normalized.split("\n");
+  const cues: SubtitleCue[] = [];
+  const timelineIssues: string[] = [];
+  let characterCount = 0;
+  let cjkCount = 0;
+  let textCount = 0;
+  let previousEnd = -1;
+  // Default field order per the ASS spec; a real [Events] Format line overrides it.
+  let fields = ["Layer", "Start", "End", "Style", "Name", "MarginL", "MarginR", "MarginV", "Effect", "Text"];
+  let inEvents = false;
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (/^\[/.test(line)) {
+      inEvents = /^\[Events\]/i.test(line);
+      continue;
+    }
+    if (!inEvents) continue;
+    if (/^Format:/i.test(line) && cues.length === 0) {
+      const declared = line.slice(line.indexOf(":") + 1).split(",").map((part) => part.trim());
+      if (declared.length >= 3 && declared.includes("Start") && declared.includes("End")) {
+        fields = declared;
+      }
+      continue;
+    }
+    if (!/^Dialogue:/i.test(line)) continue;
+
+    const startIdx = fields.indexOf("Start");
+    const endIdx = fields.indexOf("End");
+    const textIdx = fields.indexOf("Text");
+    if (startIdx < 0 || endIdx < 0) continue;
+    // Text is the LAST field by spec, so cap the split there to keep commas inside it.
+    const limit = textIdx >= 0 ? textIdx : fields.length - 1;
+    const parts = splitAssFields(line.slice(line.indexOf(":") + 1), limit + 1);
+    if (parts.length <= Math.max(startIdx, endIdx)) continue;
+
+    const startMs = parseAssTimestamp(parts[startIdx] ?? "");
+    const endMs = parseAssTimestamp(parts[endIdx] ?? "");
+    if (startMs === null || endMs === null) {
+      timelineIssues.push(`无法解析时间戳: ${(parts[startIdx] ?? "").slice(0, 60)}`);
+      continue;
+    }
+    if (endMs <= startMs) {
+      timelineIssues.push(`结束时间不晚于开始: ${(parts[startIdx] ?? "").slice(0, 60)}`);
+    }
+    // NOTE: no out-of-order check here. ASS files routinely list Dialogue lines in
+    // authoring order, not playback order (a title card or sign at 31:19 can sit
+    // first; the real subtitle file we measured had 574 false "reversed" hits out
+    // of 580). Cue ORDER is meaningless in this format — only per-cue timing is.
+
+    // ASS markup: {\pos(...)} overrides and <i>-style tags are not visible text.
+    // `\N` / `\n` are hard/soft line breaks and must become real whitespace.
+    const rawText = textIdx >= 0 ? (parts[textIdx] ?? "") : "";
+    const cueText = rawText
+      .replace(/\{[^}]*\}/g, "")
+      .replace(/\\[Nn]/g, "\n")
+      .replace(/<[^>]*>/g, "")
+      .trim();
+    if (cueText.length === 0) continue;
+    cues.push({ startMs, endMs, text: cueText });
+
+    const stripped = cueText.replace(/\s/g, "");
+    characterCount += stripped.length;
+    for (const char of stripped) {
+      textCount += 1;
+      if (isCjk(char)) cjkCount += 1;
+    }
+  }
+
+  return {
+    cues,
+    timelineIssues,
+    cjkRatio: textCount === 0 ? 0 : cjkCount / textCount,
+    characterCount,
+  };
+}
+
+/** Split ASS event fields, keeping commas inside the final (Text) field. */
+function splitAssFields(payload: string, limit: number): string[] {
+  const parts: string[] = [];
+  let current = "";
+  for (const char of payload) {
+    if (char === "," && parts.length < limit - 1) {
+      parts.push(current);
+      current = "";
+      continue;
+    }
+    current += char;
+  }
+  parts.push(current);
+  return parts;
+}
+
+/** `H:MM:SS.cc` → ms. Returns null when the value is not an ASS timestamp. */
+function parseAssTimestamp(value: string): number | null {
+  const match = /^\s*(\d{1,2}):(\d{1,2}):(\d{1,2})(?:[.:](\d{1,3}))?\s*$/.exec(value);
+  if (!match) return null;
+  const fraction = match[4] ?? "0";
+  // ASS spec says centiseconds (2 digits); accept 1-3 digits without assuming.
+  const ms = fraction.length === 1 ? Number(fraction) * 100 : Number(fraction.padEnd(3, "0").slice(0, 3));
+  return (
+    Number(match[1]) * 3_600_000 + Number(match[2]) * 60_000 + Number(match[3]) * 1000 + ms
+  );
+}
+
+/**
  * Parse an SRT payload into cues. ASS/SSA/VTT are handled by their own
  * timestamps; the shape we need (start, end, text) is identical, so one parser
  * per family keeps the verifier independent of the Emby codec mapping.
