@@ -70,6 +70,8 @@ export interface RunAcquisitionV2WorkflowRequest {
   assrtToken?: string;
   /** Local persistent-volume subtitle landing port (shared across all 6 drives). */
   localSubtitlePort?: LocalSubtitleLandingPort;
+  /** Extra subtitle sources beyond assrt (subf2m needs no token). */
+  subtitleSources?: { subf2m?: boolean };
   /** Optional Jev candidate prefilter (see orchestrator.jevJudge). */
   jevJudge?: JevJudge;
   deadLinkStore?: DeadLinkStore;
@@ -225,6 +227,7 @@ export async function runAcquisitionV2Workflow(
     ...(request.storageProvider === undefined ? {} : { storageProvider: request.storageProvider }),
     ...(request.assrtToken === undefined ? {} : { assrtToken: request.assrtToken }),
     ...(request.localSubtitlePort === undefined ? {} : { localSubtitlePort: request.localSubtitlePort }),
+    ...(request.subtitleSources === undefined ? {} : { subtitleSources: request.subtitleSources }),
     ...(request.jevJudge === undefined ? {} : { jevJudge: request.jevJudge }),
     ...(request.deadLinkStore ? { deadLinkStore: request.deadLinkStore } : {}),
     ...(request.memory ? { memory: request.memory } : {}),

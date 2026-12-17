@@ -587,7 +587,7 @@ export interface PlaybackProgress {
   lastPlayedAt: string;
 }
 
-export type LocalSubtitleSource = "assrt" | "upload";
+export type LocalSubtitleSource = "assrt" | "subf2m" | "upload";
 export type LocalSubtitleExt = "srt" | "ass" | "ssa" | "vtt" | "sup";
 export type LocalSubtitleCodec = "subrip" | "ass" | "ssa" | "vtt" | "pgssub";
 

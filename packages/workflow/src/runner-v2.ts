@@ -31,6 +31,7 @@ import {
   createLocalSubtitleLandingPort,
   type LocalSubtitleLandingPort,
 } from "./local-subtitles.js";
+import { subf2mEnabledFromEnv } from "./subtitle-sources.js";
 
 /**
  * Phase 7d — production persist wrappers on the V2 engine. These mirror the old
@@ -64,8 +65,10 @@ interface TvV2Common {
   selectionPreference?: string;
   /** The run's drive brand ("pan115" | "quark") — selects brand-specific skill. */
   storageProvider?: string;
-  /** assrt token (Settings → 字幕来源). Undefined = 字幕流程不触发。 */
+  /** assrt token (Settings → 字幕来源). Undefined = 字幕流程不触发（除非启用了其它源）。 */
   assrtToken?: string;
+  /** Extra subtitle sources beyond assrt (subf2m needs no token). */
+  subtitleSources?: { subf2m?: boolean };
   /** Optional Jev candidate prefilter (Settings); resolved per account by the worker. */
   jevJudge?: JevJudge;
   /** Agent memory on/off (Settings → AI 模型, default on). When on, the repository
@@ -103,6 +106,7 @@ function passthrough(
   storageProvider?: string;
   assrtToken?: string;
   localSubtitlePort?: LocalSubtitleLandingPort;
+  subtitleSources?: { subf2m?: boolean };
   jevJudge?: JevJudge;
   memory?: { store: AgentMemoryStore; accountId: string; drive?: string };
   titleResearch?: TitleResearchOptions;
@@ -118,6 +122,7 @@ function passthrough(
     ...(input.selectionPreference === undefined ? {} : { selectionPreference: input.selectionPreference }),
     ...(input.storageProvider === undefined ? {} : { storageProvider: input.storageProvider }),
     ...(input.assrtToken === undefined ? {} : { assrtToken: input.assrtToken }),
+    ...(input.subtitleSources === undefined ? {} : { subtitleSources: input.subtitleSources }),
     ...(input.jevJudge === undefined ? {} : { jevJudge: input.jevJudge }),
     ...(input.titleResearch === undefined ? {} : { titleResearch: input.titleResearch }),
     ...(input.drives === undefined ? {} : { drives: input.drives }),
@@ -130,8 +135,16 @@ function localSubtitlePortOption(input: {
   title: MediaTitle;
   seasons?: readonly number[];
   assrtToken?: string;
+  subtitleSources?: { subf2m?: boolean };
 }): { localSubtitlePort?: LocalSubtitleLandingPort } {
-  if (!input.assrtToken || !input.assrtToken.trim()) return {};
+  // Any configured source arms the landing port: subf2m needs no token, so
+  // requiring an assrt token here would silently disable a subf2m-only setup.
+  const hasAssrt = Boolean(input.assrtToken && input.assrtToken.trim());
+  const hasOtherSource =
+    input.subtitleSources === undefined
+      ? subf2mEnabledFromEnv()
+      : input.subtitleSources.subf2m === true;
+  if (!hasAssrt && !hasOtherSource) return {};
   if (!input.repository.upsertLocalSubtitle || !input.repository.listLocalSubtitles) return {};
   const allowedSeasons = input.seasons?.filter((s) => Number.isInteger(s) && s > 0);
   return {

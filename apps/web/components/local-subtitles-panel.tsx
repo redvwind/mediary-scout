@@ -349,7 +349,7 @@ function LocalSubtitlesPanelInner({
                       {item.fileName}
                     </span>
                     <small className="local-subtitle-meta">
-                      {formatBytesCompact(item.sizeBytes)} · {item.source === "assrt" ? "伪射手" : "上传"}
+                      {formatBytesCompact(item.sizeBytes)} · {item.source === "assrt" ? "伪射手" : item.source === "subf2m" ? "subf2m" : "上传"}
                     </small>
                   </div>
                   <button

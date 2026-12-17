@@ -831,9 +831,22 @@ function isLikelyExpiredDownloadError(error: unknown): boolean {
   return /HTTP (?:401|403|404|410)\b/i.test(msg);
 }
 
+/** Which source a candidateId belongs to: the multi-source router offsets
+ *  subf2m ids by 1e9 (see subtitle-sources.ts). Keeping the offset check here
+ *  (rather than importing the constant) keeps this module free of a cycle. */
+export function subtitleSourceForCandidateId(candidateId: number): LocalSubtitleSource {
+  return candidateId >= 1_000_000_000 ? "subf2m" : "assrt";
+}
+
+function sourceRefForCandidateId(candidateId: number): string {
+  const source = subtitleSourceForCandidateId(candidateId);
+  return source === "subf2m" ? `subf2m:${candidateId - 1_000_000_000}` : `assrt:${candidateId}`;
+}
+
 /**
- * Download an assrt.net subtitle package (direct subtitle files OR whole-package `.zip`),
+ * Download a subtitle package (direct subtitle files OR whole-package `.zip`),
  * normalize encodings to UTF-8, match episodes, and persist to local volume + DB.
+ * Used by every source: the candidateId's range decides the recorded source.
  */
 export async function ingestAssrtSubtitlePackage(input: {
   repository: LocalSubtitleStorePort;
@@ -994,8 +1007,8 @@ export async function ingestAssrtSubtitlePackage(input: {
           episodeCode: target.episodeCode,
           fileName: cleanName,
           rawBytes: data,
-          source: "assrt",
-          sourceRef: `assrt:${input.candidateId}`,
+          source: subtitleSourceForCandidateId(input.candidateId),
+          sourceRef: sourceRefForCandidateId(input.candidateId),
         });
         return { kind: "saved" as const, saved };
       } catch (err) {
@@ -1075,8 +1088,8 @@ export async function ingestAssrtSubtitlePackage(input: {
         matchName: entry.archivePath,
         data: entry.data,
       })),
-      source: "assrt",
-      sourceRef: `assrt:${input.candidateId}`,
+      source: subtitleSourceForCandidateId(input.candidateId),
+      sourceRef: sourceRefForCandidateId(input.candidateId),
       ...(input.allowedSeasons !== undefined ? { allowedSeasons: input.allowedSeasons } : {}),
       ...(input.defaultSeasonNumber !== undefined ? { defaultSeasonNumber: input.defaultSeasonNumber } : {}),
       ...(input.targetSeasonNumber !== undefined ? { targetSeasonNumber: input.targetSeasonNumber } : {}),
