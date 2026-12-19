@@ -93,6 +93,11 @@ export interface SubtitleAcquisitionOptions {
   /** Reject a subtitle whose file name omits the episode code, when the caller
    *  knows the target episode. Off by default: single-file packages are normal. */
   requireEpisodeMarker?: boolean;
+  /** Guarantee at least this many candidates from EACH source (when the source
+   *  has that many) inside the maxCandidates window. Without it a high-scoring
+   *  first source can push the second source out of the window entirely. Only
+   *  applies to candidates carrying `source`; other candidates are unaffected. */
+  perSourceFloor?: number;
 }
 
 /**
@@ -136,7 +141,11 @@ export async function acquireSubtitlesForTarget(
     };
   }
 
-  const ranked = rankCandidates(dedupeById(candidates), input.target).slice(0, maxCandidates);
+  const ranked = selectCandidates(
+    rankCandidates(dedupeById(candidates), input.target),
+    maxCandidates,
+    options.perSourceFloor ?? 1,
+  );
 
   let landedCount = 0;
   // --- verify then land, best candidate first --------------------------
@@ -329,6 +338,67 @@ export function rankCandidates(
   });
   scored.sort((a, b) => b.score - a.score);
   return scored.map((entry) => entry.candidate);
+}
+
+/** Take the top `maxCandidates` by rank, then claw back a floor for any source
+ *  that the cut would otherwise drop entirely. Pure so it can be tested with
+ *  plain arrays; preserves rank order of the final list. */
+export function selectCandidates(
+  ranked: readonly AssrtCandidate[],
+  maxCandidates: number,
+  perSourceFloor: number,
+): AssrtCandidate[] {
+  if (maxCandidates <= 0) return [];
+  const selected = ranked.slice(0, maxCandidates);
+  if (perSourceFloor <= 0) return selected;
+  const selectedIds = new Set(selected.map((candidate) => candidate.id));
+  const selectedCountBySource = new Map<string, number>();
+  for (const candidate of selected) {
+    if (candidate.source) {
+      selectedCountBySource.set(candidate.source, (selectedCountBySource.get(candidate.source) ?? 0) + 1);
+    }
+  }
+  for (const source of new Set(ranked.map((candidate) => candidate.source).filter(Boolean))) {
+    const key = source!;
+    const have = selectedCountBySource.get(key) ?? 0;
+    const shortage = Math.min(perSourceFloor, ranked.filter((c) => c.source === key).length) - have;
+    for (let i = 0; i < shortage; i += 1) {
+      const best = ranked.find((candidate) => candidate.source === key && !selectedIds.has(candidate.id));
+      if (!best) break;
+      // Replace the lowest-ranked non-protected tail entry so the window size holds.
+      const victimIndex = findReplaceableIndex(selected, selectedCountBySource, perSourceFloor);
+      if (victimIndex === -1) break;
+      const victim = selected[victimIndex]!;
+      selectedIds.delete(victim.id);
+      if (victim.source) {
+        selectedCountBySource.set(victim.source, (selectedCountBySource.get(victim.source) ?? 1) - 1);
+      }
+      selected.splice(victimIndex, 1, best);
+      selectedIds.add(best.id);
+      selectedCountBySource.set(key, (selectedCountBySource.get(key) ?? 0) + 1);
+    }
+  }
+  // Restore rank order: replacements are spliced in at the victim's slot, which
+  // can put a clawed-back candidate ahead of a higher-ranked one.
+  const rankIndex = new Map(ranked.map((candidate, index) => [candidate.id, index]));
+  return selected
+    .slice()
+    .sort((a, b) => (rankIndex.get(a.id) ?? 0) - (rankIndex.get(b.id) ?? 0));
+}
+
+/** Last entry whose source can lose one more candidate without breaking its floor. */
+function findReplaceableIndex(
+  selected: readonly AssrtCandidate[],
+  countsBySource: Map<string, number>,
+  perSourceFloor: number,
+): number {
+  for (let i = selected.length - 1; i >= 0; i -= 1) {
+    const candidate = selected[i]!;
+    if (!candidate.source) return i;
+    const count = countsBySource.get(candidate.source) ?? 0;
+    if (count > perSourceFloor) return i;
+  }
+  return -1;
 }
 
 function dedupeById(candidates: readonly AssrtCandidate[]): AssrtCandidate[] {
