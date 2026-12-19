@@ -29,6 +29,16 @@ export interface MultiSourceSubtitleProviderOptions {
   assrtFetchJson?: (url: string) => Promise<unknown>;
   /** 测试注入：替换 subf2m 的 HTML 取数。 */
   subf2mFetchText?: (url: string) => Promise<string>;
+  /** 可观测：任一源失败时回调（默认 console.warn，带源名与原因）。
+   *  以前两源都静默吞错回 []，日志里「没货」和「站点挂了」无法区分。 */
+  onSourceError?: (info: { source: string; endpoint: string; error: string }) => void;
+}
+
+/** 默认的源错误日志：一行、带标签，形制跟随 worker.ts 的 console.warn([标签] 键=值…)。 */
+function defaultSourceError(info: { source: string; endpoint: string; error: string }): void {
+  console.warn(
+    `[subtitle-source] source=${info.source} endpoint=${info.endpoint} error=${info.error.slice(0, 200)}`,
+  );
 }
 
 /** Whether the subf2m source is on, from the environment.
@@ -52,32 +62,36 @@ export function subf2mEnabledFromEnv(env: NodeJS.ProcessEnv = process.env): bool
 export function createMultiSourceSubtitleProvider(
   options: MultiSourceSubtitleProviderOptions,
 ): (AssrtProviderPort & { sources: readonly string[] }) | undefined {
+  const reportSourceError = options.onSourceError ?? defaultSourceError;
   const assrt =
     options.assrtToken && options.assrtToken.trim() !== ""
       ? new AssrtSubtitleProvider({
           token: options.assrtToken,
           ...(options.assrtFetchJson ? { fetchJson: options.assrtFetchJson } : {}),
+          onError: (info) => reportSourceError({ source: "assrt", ...info }),
         })
       : null;
   const subf2m =
     options.subf2m === true
-      ? new Subf2mSubtitleProvider(
-          options.subf2mFetchText ? { fetchText: options.subf2mFetchText } : {},
-        )
+      ? new Subf2mSubtitleProvider({
+          ...(options.subf2mFetchText ? { fetchText: options.subf2mFetchText } : {}),
+          onError: (info) => reportSourceError({ source: "subf2m", ...info }),
+        })
       : null;
 
   if (!assrt && !subf2m) return undefined;
-  if (!assrt) return withSubf2mOnly(subf2m!);
-  if (!subf2m) return withAssrtOnly(assrt);
+  if (!assrt) return withSubf2mOnly(subf2m!, reportSourceError);
+  if (!subf2m) return withAssrtOnly(assrt, reportSourceError);
 
   return {
     sources: ["assrt", "subf2m"],
     async search(keyword: string): Promise<AssrtCandidate[]> {
       const [assrtHits, subf2mHits] = await Promise.all([
-        safe(() => assrt.search(keyword)),
-        safe(() => subf2m.search(keyword)),
+        safe(() => assrt.search(keyword), reportSourceError, "assrt", "search"),
+        safe(() => subf2m.search(keyword), reportSourceError, "subf2m", "search"),
       ]);
-      return [...assrtHits, ...subf2mHits.map(shiftCandidate)];
+      const taggedAssrt = assrtHits.map((candidate) => ({ ...candidate, source: "assrt" as const }));
+      return interleaveSources([taggedAssrt, subf2mHits.map(shiftCandidate)]);
     },
     async detail(id: number): Promise<AssrtSubtitleFile[]> {
       if (isSubf2mId(id)) return subf2m.detail(id - SUBF2M_ID_OFFSET);
@@ -86,19 +100,30 @@ export function createMultiSourceSubtitleProvider(
   };
 }
 
-function withAssrtOnly(assrt: AssrtSubtitleProvider): AssrtProviderPort & { sources: readonly string[] } {
+type SourceErrorReporter = (info: { source: string; endpoint: string; error: string }) => void;
+
+function withAssrtOnly(
+  assrt: AssrtSubtitleProvider,
+  report: SourceErrorReporter,
+): AssrtProviderPort & { sources: readonly string[] } {
   return {
     sources: ["assrt"],
-    search: (keyword: string) => assrt.search(keyword),
+    async search(keyword: string): Promise<AssrtCandidate[]> {
+      const hits = await safe(() => assrt.search(keyword), report, "assrt", "search");
+      return hits.map((candidate) => ({ ...candidate, source: "assrt" as const }));
+    },
     detail: (id: number) => assrt.detail(id),
   };
 }
 
-function withSubf2mOnly(subf2m: Subf2mSubtitleProvider): AssrtProviderPort & { sources: readonly string[] } {
+function withSubf2mOnly(
+  subf2m: Subf2mSubtitleProvider,
+  report: SourceErrorReporter,
+): AssrtProviderPort & { sources: readonly string[] } {
   return {
     sources: ["subf2m"],
     async search(keyword: string): Promise<AssrtCandidate[]> {
-      return (await safe(() => subf2m.search(keyword))).map(shiftCandidate);
+      return (await safe(() => subf2m.search(keyword), report, "subf2m", "search")).map(shiftCandidate);
     },
     async detail(id: number): Promise<AssrtSubtitleFile[]> {
       if (!isSubf2mId(id)) return [];
@@ -118,13 +143,38 @@ function shiftCandidate(candidate: AssrtCandidate): AssrtCandidate {
     ...candidate,
     id: candidate.id + SUBF2M_ID_OFFSET,
     releaseSite: candidate.releaseSite ?? "subf2m",
+    source: "subf2m" as const,
   };
 }
 
-async function safe<T>(fn: () => Promise<T[]>): Promise<T[]> {
+/** Round-robin merge of per-source candidate lists, preserving each source's
+ *  own order. Why not concatenate: the acquisition layer ranks and then takes
+ *  the first N (6) candidates, so a high-volume source would otherwise push a
+ *  low-volume one entirely out of the window and the second source would be
+ *  dead weight. Interleaving guarantees both sources get their best entries
+ *  examined before the cap can bite. */
+export function interleaveSources(lists: readonly AssrtCandidate[][]): AssrtCandidate[] {
+  const out: AssrtCandidate[] = [];
+  const maxLength = lists.reduce((max, list) => Math.max(max, list.length), 0);
+  for (let i = 0; i < maxLength; i += 1) {
+    for (const list of lists) {
+      const candidate = list[i];
+      if (candidate !== undefined) out.push(candidate);
+    }
+  }
+  return out;
+}
+
+async function safe<T>(
+  fn: () => Promise<T[]>,
+  report?: ((info: { source: string; endpoint: string; error: string }) => void) | undefined,
+  source = "unknown",
+  endpoint = "search",
+): Promise<T[]> {
   try {
     return await fn();
-  } catch {
+  } catch (error) {
+    report?.({ source, endpoint, error: String(error instanceof Error ? error.message : error) });
     return [];
   }
 }

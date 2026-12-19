@@ -14,9 +14,15 @@
  *    包内通常多集（实测 Slow Horses S04 为 6 集 .cn&en.ass）。
  *
  * 容错哲学与 ASSRT 一致：任何非命中（无结果 / 反爬拦截 / 网络异常 / 结构变化）
- * 一律返回空，绝不抛错，让上层软评判。
+ * 一律返回空，绝不抛错，让上层软评判。但与 ASSRT 不同的是，失败会通过 onError
+ * 报出去（配了才有），否则「没货」和「站点挂了」在日志里长得一样。
+ *
+ * 请求节奏：默认的 fetchText 会经过抖动限速（base 2s + 0-3s 随机）；注入自定义
+ * fetchText 的测试不睡，显式传 limiter 可单独验证节流。
  */
 import type { AssrtCandidate, AssrtSubtitleFile } from "./subtitle-provider.js";
+import { findNextTag, hasClassToken } from "./html-tag-scan.js";
+import { JitteredIntervalLimiter } from "./jittered-limiter.js";
 
 const SUBF2M_BASE_URL = "https://subf2m.co";
 const SUBF2M_FETCH_TIMEOUT_MS = 20000;
@@ -24,11 +30,24 @@ const SUBF2M_FETCH_TIMEOUT_MS = 20000;
 const SUBF2M_USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
+/** 礼貌节流：subf2m 是非官方抓取，没有公开配额；恒定间隔本身是可指纹特征。 */
+export const SUBF2M_MIN_INTERVAL_MS = 2_000;
+export const SUBF2M_JITTER_RANGE_MS = 3_000;
+
 export type Subf2mFetchText = (url: string) => Promise<string>;
+
+export interface Subf2mSourceError {
+  endpoint: string;
+  error: string;
+}
 
 export interface Subf2mSubtitleProviderOptions {
   fetchText?: Subf2mFetchText;
   baseUrl?: string;
+  /** 默认对内置 fetch 生效；注入 fetchText 时不额外节流（测试快）。 */
+  limiter?: { wait(): Promise<void> } | null;
+  /** 失败可观测出口。不传则静默（保持旧行为）。 */
+  onError?: (info: Subf2mSourceError) => void;
 }
 
 /** 搜索页一条命中：剧集页路径 + 展示名。 */
@@ -59,7 +78,7 @@ async function defaultSubf2mFetchText(url: string): Promise<string> {
     signal: AbortSignal.timeout(SUBF2M_FETCH_TIMEOUT_MS),
   });
   if (!response.ok) {
-    throw new Error(`subf2m request failed with HTTP ${response.status}`);
+    throw new Error(`HTTP ${response.status}`);
   }
   return response.text();
 }
@@ -77,12 +96,20 @@ function stripTags(html: string): string {
     .trim();
 }
 
+/** inner HTML up to the closing tag (bounded so a malformed page cannot scan to EOF). */
+function innerTextUpTo(html: string, fromIndex: number, closePattern: RegExp, maxLength: number): string {
+  const rest = html.slice(fromIndex, fromIndex + maxLength);
+  const match = closePattern.exec(rest);
+  return match ? rest.slice(0, match.index) : rest;
+}
+
 /** subf2m 的中文语言路径。繁体走同一分类，仍按简体抓（社区中字多为简）。 */
 const CHINESE_LANG_PATH = "chinese-simplified";
 
 export class Subf2mSubtitleProvider {
   private readonly fetchText: Subf2mFetchText;
   private readonly baseUrl: string;
+  private readonly onError: ((info: Subf2mSourceError) => void) | undefined;
   /** 详情路径缓存：数字 id → 完整详情路径。由 search 填充，detail 依赖它。
    *  只活在单个实例内：subf2m 没有按 id 反查的能力，重启后必须重新 search。 */
   private readonly detailPathById = new Map<number, string>();
@@ -92,8 +119,25 @@ export class Subf2mSubtitleProvider {
   private readonly expandedTitlePaths = new Set<string>();
 
   constructor(options: Subf2mSubtitleProviderOptions = {}) {
-    this.fetchText = options.fetchText ?? defaultSubf2mFetchText;
     this.baseUrl = options.baseUrl ?? SUBF2M_BASE_URL;
+    this.onError = options.onError;
+    if (options.fetchText) {
+      this.fetchText = options.limiter
+        ? async (url) => {
+            await options.limiter!.wait();
+            return options.fetchText!(url);
+          }
+        : options.fetchText;
+    } else {
+      const limiter =
+        options.limiter === undefined
+          ? new JitteredIntervalLimiter(SUBF2M_MIN_INTERVAL_MS, SUBF2M_JITTER_RANGE_MS)
+          : options.limiter;
+      this.fetchText = async (url) => {
+        if (limiter) await limiter.wait();
+        return defaultSubf2mFetchText(url);
+      };
+    }
   }
 
   /** 按标题搜索，返回可喂给通用 acquisition 流程的候选。
@@ -149,21 +193,28 @@ export class Subf2mSubtitleProvider {
     let html: string;
     try {
       html = await this.fetchText(url);
-    } catch {
+    } catch (error) {
+      this.onError?.({ endpoint: "searchbytitle", error: String(error instanceof Error ? error.message : error) });
       return [];
     }
     const hits: Subf2mTitleHit[] = [];
-    const re = /<a href="(\/subtitles\/[^"\/]+)"[^>]*>([\s\S]{0,200}?)<\/a>/g;
-    let match: RegExpExecArray | null;
-    while ((match = re.exec(html)) !== null) {
-      const path = match[1]!;
-      const label = stripTags(match[2] ?? "");
+    let from = 0;
+    for (;;) {
+      const tag = findNextTag(html, "a", from);
+      if (!tag) break;
+      from = tag.end;
+      const href = tag.attrs.href ?? "";
+      // 剧集页链接恰为 /subtitles/<slug>（无语言段、无尾部参数）。
+      const pathMatch = /^\/subtitles\/([^/?#]+)\/?$/.exec(href);
+      if (!pathMatch) continue;
+      const inner = innerTextUpTo(html, tag.end, /<\/a\s*>/i, 400);
+      const label = stripTags(inner);
       if (!label) continue;
       // 展示名形如 "Slow Horses - Season 4  (2022)"，年份在末尾括号里。
       const yearMatch = /\((\d{4})\)\s*$/.exec(label);
       const year = yearMatch ? Number.parseInt(yearMatch[1]!, 10) : undefined;
       hits.push({
-        path,
+        path: `/subtitles/${pathMatch[1]}`,
         title: label.replace(/\s*\(\d{4}\)\s*$/, "").trim(),
         ...(year !== undefined && Number.isFinite(year) ? { year } : {}),
       });
@@ -178,25 +229,47 @@ export class Subf2mSubtitleProvider {
     let html: string;
     try {
       html = await this.fetchText(url);
-    } catch {
+    } catch (error) {
+      this.onError?.({ endpoint: "title-page", error: String(error instanceof Error ? error.message : error) });
       return [];
     }
     const entries: Subf2mSubtitleEntry[] = [];
     // 每条字幕以 `<a class='download icon-download' href='/subtitles/<slug>/<lang>/<id>'>` 收尾，
-    // 前面同一 <li class='item'> 内有文件名清单与备注。按**条目**（class='item'）
-    // 分段 —— 不能按 `<li` 切，条目内部还有嵌套 <li>（文件名清单），会把文件名
-    // 切到上一个块外面去。
-    const blocks = html.split(/<li[^>]*class=['"]item\b[^>]*>/i);
-    for (const block of blocks) {
-      const hrefMatch = /class='download icon-download' href='([^']+)'/.exec(block);
-      if (!hrefMatch) continue;
-      const detailPath = hrefMatch[1]!;
-      if (!/^\/subtitles\/.+\/\d+$/.test(detailPath)) continue;
+    // 前面同一 `<li class='item'>` 内有文件名清单与备注。按**条目**（class 含 item）
+    // 分段 —— 不能按裸 `<li` 切，条目内部还有嵌套 <li>（文件名清单），会把文件名
+    // 切到上一个块外面去。标签扫描对属性顺序/引号风格免疫。
+    const itemStarts: number[] = [];
+    let scan = 0;
+    for (;;) {
+      const tag = findNextTag(html, "li", scan);
+      if (!tag) break;
+      scan = tag.end;
+      if (hasClassToken(tag, "item")) itemStarts.push(tag.start);
+    }
+    for (let i = 0; i < itemStarts.length; i += 1) {
+      const block = html.slice(itemStarts[i]!, i + 1 < itemStarts.length ? itemStarts[i + 1] : html.length);
+
+      let detailPath: string | null = null;
+      let from = 0;
+      for (;;) {
+        const tag = findNextTag(block, "a", from);
+        if (!tag) break;
+        from = tag.end;
+        if (hasClassToken(tag, "download") && hasClassToken(tag, "icon-download")) {
+          detailPath = tag.attrs.href ?? null;
+          break;
+        }
+      }
+      if (!detailPath || !/^\/subtitles\/.+\/\d+$/.test(detailPath)) continue;
+
       const fileNames: string[] = [];
-      const nameRe = /<li>([^<]{1,400})<\/li>/g;
-      let nameMatch: RegExpExecArray | null;
-      while ((nameMatch = nameRe.exec(block)) !== null) {
-        const name = (nameMatch[1] ?? "").trim();
+      let liScan = 0;
+      for (;;) {
+        const tag = findNextTag(block, "li", liScan);
+        if (!tag) break;
+        liScan = tag.end;
+        if (hasClassToken(tag, "item")) continue;
+        const name = stripTags(innerTextUpTo(block, tag.end, /<\/li\s*>/i, 400));
         // Release names usually carry NO extension (plain `.srt`/`.ass` listings
         // are rarer), so accept either an explicit subtitle extension or an SxxEyy
         // marker. Short labels (language names, "Visited") are dropped here.
@@ -205,14 +278,24 @@ export class Subf2mSubtitleProvider {
         const hasEpisode = /\bS\d{1,2}[ ._-]?E\d{1,3}\b/i.test(name);
         if (hasExt || hasEpisode) fileNames.push(name);
       }
-      const comment = stripTags((/<p>([\s\S]{0,300}?)<\/p>/.exec(block) ?? [])[1] ?? "");
-      const langMatch = /<span class='language [^']*'>([^<]+)<\/span>/.exec(block);
-      entries.push({
-        detailPath,
-        fileNames,
-        language: langMatch ? langMatch[1]!.trim() : "",
-        comment,
-      });
+
+      let comment = "";
+      const pTag = findNextTag(block, "p", 0);
+      if (pTag) comment = stripTags(innerTextUpTo(block, pTag.end, /<\/p\s*>/i, 400));
+
+      let language = "";
+      let spanScan = 0;
+      for (;;) {
+        const tag = findNextTag(block, "span", spanScan);
+        if (!tag) break;
+        spanScan = tag.end;
+        if (hasClassToken(tag, "language")) {
+          language = stripTags(innerTextUpTo(block, tag.end, /<\/span\s*>/i, 200));
+          break;
+        }
+      }
+
+      entries.push({ detailPath, fileNames, language, comment });
     }
     return entries;
   }

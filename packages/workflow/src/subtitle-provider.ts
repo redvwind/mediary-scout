@@ -22,6 +22,9 @@ export interface AssrtCandidate {
   releaseSite?: string;
   /** 上传时间(upload_time),新旧判断证据。 */
   uploadTime?: string;
+  /** 来源标识（多源路由给候选打标：`assrt` / `subf2m`）。单源直连时可省略。
+   *  用于「每源保底配额」的选择逻辑，不参与展示排序。 */
+  source?: string;
 }
 
 export interface AssrtSubtitleFile {
@@ -40,6 +43,8 @@ export interface AssrtProviderPort {
 export interface AssrtSubtitleProviderOptions {
   token: string;
   fetchJson?: AssrtFetchJson;
+  /** 失败可观测出口（网络异常 / 非 0 状态）。不传则静默，保持旧行为。 */
+  onError?: (info: { endpoint: string; error: string }) => void;
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -52,10 +57,12 @@ function str(v: unknown): string {
 export class AssrtSubtitleProvider {
   private readonly token: string;
   private readonly fetchJson: AssrtFetchJson;
+  private readonly onError: ((info: { endpoint: string; error: string }) => void) | undefined;
 
   constructor(options: AssrtSubtitleProviderOptions) {
     this.token = options.token;
     this.fetchJson = options.fetchJson ?? defaultAssrtFetchJson;
+    this.onError = options.onError;
   }
 
   /** Search assrt for a keyword. Returns [] on ANY miss/error (never throws). */
@@ -64,10 +71,17 @@ export class AssrtSubtitleProvider {
     let body: unknown;
     try {
       body = await this.fetchJson(url);
-    } catch {
+    } catch (error) {
+      this.onError?.({ endpoint: "sub/search", error: String(error instanceof Error ? error.message : error) });
       return [];
     }
-    if (!isRecord(body) || body["status"] !== 0) return [];
+    if (!isRecord(body) || body["status"] !== 0) {
+      this.onError?.({
+        endpoint: "sub/search",
+        error: `status=${isRecord(body) ? String(body["status"]) : "malformed"} ${isRecord(body) ? str(body["errmsg"]) : ""}`.trim(),
+      });
+      return [];
+    }
     const sub = body["sub"];
     if (!isRecord(sub)) return [];
     const subs = sub["subs"];
@@ -108,10 +122,17 @@ export class AssrtSubtitleProvider {
     let body: unknown;
     try {
       body = await this.fetchJson(url);
-    } catch {
+    } catch (error) {
+      this.onError?.({ endpoint: "sub/detail", error: String(error instanceof Error ? error.message : error) });
       return [];
     }
-    if (!isRecord(body) || body["status"] !== 0) return [];
+    if (!isRecord(body) || body["status"] !== 0) {
+      this.onError?.({
+        endpoint: "sub/detail",
+        error: `status=${isRecord(body) ? String(body["status"]) : "malformed"} ${isRecord(body) ? str(body["errmsg"]) : ""}`.trim(),
+      });
+      return [];
+    }
     const sub = body["sub"];
     if (!isRecord(sub) || !Array.isArray(sub["subs"]) || sub["subs"].length === 0) return [];
     const record = sub["subs"][0];
